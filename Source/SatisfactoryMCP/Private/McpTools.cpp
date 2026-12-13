@@ -399,10 +399,10 @@ namespace
 				{
 					continue;
 				}
-				// The inventory is found as a component rather than through the storage class's
-				// inline getter, so reading it does not depend on the class's memory layout.
+				// The storage inventory specifically: a storage building also carries other
+				// inventories (such as its power-shard slots), which are usually empty.
 				TArray<FInventoryStack> Stacks;
-				UFGInventoryComponent* Inv = (*It)->FindComponentByClass<UFGInventoryComponent>();
+				UFGInventoryComponent* Inv = (*It)->GetStorageInventory();
 				if (Inv && IsValid(Inv) && Inv->IsValidLowLevelFast(true))
 				{
 					Inv->GetInventoryStacks(Stacks, false);
@@ -1576,7 +1576,12 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, X, Y, Z, Radius, &NameFilter, bApply, bForce, &Result]()
+		TWeakObjectPtr<AActor> Dismantled;
+		FString DismantledClass;
+		int32 NumChildren = 0;
+		int32 RefundedToPlayer = 0;
+		int32 RefundedToCrate = 0;
+		RunOnGameThread([&World, X, Y, Z, Radius, &NameFilter, bApply, &Result, &Dismantled, &DismantledClass, &NumChildren, &RefundedToPlayer, &RefundedToCrate]()
 		{
 			const FVector Center(X * 100.0, Y * 100.0, Z * 100.0);
 			const FString F = LowerUnicode(NameFilter);
@@ -1672,17 +1677,53 @@ namespace
 			{
 				IFGDismantleInterface::Execute_Dismantle(A);
 			}
-			// Dismantle marks the actor for destruction; it leaves the world at the end of the frame.
-			bool bDead = !IsValid(Target) || Target->IsActorBeingDestroyed();
-			if (!bDead && bForce)
-			{
-				Target->K2_DestroyActor();
-				bDead = !IsValid(Target) || Target->IsActorBeingDestroyed();
-			}
-			Result = FString::Printf(TEXT("{\"dismantled\":\"%s\",\"gone\":%s,\"children\":%d,\"refundedToPlayer\":%d,\"refundedToCrate\":%d}"),
-				*Cls, bDead ? TEXT("true") : TEXT("false"), ToDismantle.Num() - 1, ToPlayer, ToCrate);
+			Dismantled = Target;
+			DismantledClass = Cls;
+			NumChildren = ToDismantle.Num() - 1;
+			RefundedToPlayer = ToPlayer;
+			RefundedToCrate = ToCrate;
 		});
-		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+		if (!Result.IsEmpty())
+		{
+			return {false, Result};
+		}
+		if (DismantledClass.IsEmpty())
+		{
+			return {true, TEXT("{\"error\":\"game thread timeout\"}")};
+		}
+
+		// The game removes a dismantled building once its dismantle effect has played, some
+		// frames later, so the building is checked again until it is gone or 5 s have passed.
+		bool bGone = false;
+		const double WaitStart = FPlatformTime::Seconds();
+		while (true)
+		{
+			RunOnGameThread([&Dismantled, &bGone]()
+			{
+				const AActor* A = Dismantled.Get();
+				bGone = !A || A->IsActorBeingDestroyed();
+			});
+			if (bGone || FPlatformTime::Seconds() - WaitStart > 5.0)
+			{
+				break;
+			}
+			FPlatformProcess::Sleep(0.1f);
+		}
+		if (!bGone && bForce)
+		{
+			RunOnGameThread([&Dismantled, &bGone]()
+			{
+				if (AActor* A = Dismantled.Get())
+				{
+					A->K2_DestroyActor();
+				}
+				const AActor* After = Dismantled.Get();
+				bGone = !After || After->IsActorBeingDestroyed();
+			});
+		}
+		Result = FString::Printf(TEXT("{\"dismantled\":\"%s\",\"gone\":%s,\"children\":%d,\"refundedToPlayer\":%d,\"refundedToCrate\":%d}"),
+			*DismantledClass, bGone ? TEXT("true") : TEXT("false"), NumChildren, RefundedToPlayer, RefundedToCrate);
+		return {false, Result};
 	}
 
 	FMcpToolResult ToolBuildMany(const TSharedPtr<FJsonObject>& Args)
