@@ -20,6 +20,8 @@
 #include "Buildables/FGBuildableStorage.h"
 #include "Buildables/FGBuildableGeneratorFuel.h"
 #include "FGInventoryComponent.h"
+#include "FGDismantleInterface.h"
+#include "FGItemPickup_Spawnable.h"
 #include "FGRecipe.h"
 #include "ItemAmount.h"
 #include "Resources/FGItemDescriptor.h"
@@ -397,8 +399,11 @@ namespace
 				{
 					continue;
 				}
+				// The inventory is found as a component rather than through the storage class's
+				// inline getter, so reading it does not depend on the class's memory layout.
 				TArray<FInventoryStack> Stacks;
-				if (UFGInventoryComponent* Inv = (*It)->GetStorageInventory())
+				UFGInventoryComponent* Inv = (*It)->FindComponentByClass<UFGInventoryComponent>();
+				if (Inv && IsValid(Inv) && Inv->IsValidLowLevelFast(true))
 				{
 					Inv->GetInventoryStacks(Stacks, false);
 				}
@@ -966,6 +971,58 @@ namespace
 		return Hit;
 	}
 
+	// Turns a placed hologram to face WantYaw (degrees). The scroll-rotate value is an offset
+	// from wherever placement puts the hologram, and its unit differs between hologram types
+	// (degrees for most, rotation steps for some), so the base facing is measured with the
+	// offset at 0 and each candidate value is checked against the facing it produces.
+	// Returns the yaw the hologram ends up with.
+	float AlignHologramYaw(AFGHologram* H, const FHitResult& Hit, float WantYaw)
+	{
+		const FVector WantFwd(FMath::Cos(FMath::DegreesToRadians(WantYaw)), FMath::Sin(FMath::DegreesToRadians(WantYaw)), 0.f);
+		auto Facing = [H]()
+		{
+			FVector F = H->GetActorForwardVector();
+			F.Z = 0.f;
+			return F.GetSafeNormal();
+		};
+		H->SetScrollRotateValue(0);
+		H->UpdateHologramPlacement(Hit);
+		const FVector BaseFwd = Facing();
+		if (BaseFwd.IsNearlyZero())
+		{
+			return H->GetActorRotation().Yaw;
+		}
+		const float BaseYaw = FMath::RadiansToDegrees(FMath::Atan2(BaseFwd.Y, BaseFwd.X));
+		const float Delta = FMath::FindDeltaAngleDegrees(BaseYaw, WantYaw);
+		const int32 Step = FMath::Max(1, H->GetRotationStep());
+		const int32 Candidates[] = {
+			FMath::RoundToInt(Delta),
+			FMath::RoundToInt(-Delta),
+			FMath::RoundToInt(Delta / Step),
+			FMath::RoundToInt(-Delta / Step),
+		};
+		int32 Best = 0;
+		float BestDot = FVector::DotProduct(BaseFwd, WantFwd);
+		for (const int32 Value : Candidates)
+		{
+			H->SetScrollRotateValue(Value);
+			H->UpdateHologramPlacement(Hit);
+			const float Dot = FVector::DotProduct(Facing(), WantFwd);
+			if (Dot > BestDot)
+			{
+				BestDot = Dot;
+				Best = Value;
+			}
+			if (Dot >= 0.9995f)
+			{
+				break;
+			}
+		}
+		H->SetScrollRotateValue(Best);
+		H->UpdateHologramPlacement(Hit);
+		return H->GetActorRotation().Yaw;
+	}
+
 	// Resolve a user query ("smelter", "Conveyor Belt Mk1", "Build_SmelterMk1"...) to a
 	// recipe whose product is a build descriptor with a hologram class.
 	bool ResolveBuildRecipe(const FString& Query, TSubclassOf<UFGRecipe>& OutRecipe, FString& OutProduct, TArray<FString>& Near)
@@ -973,6 +1030,7 @@ namespace
 		const FString Q = LowerUnicode(Query);
 		UClass* RecipeBase = UFGRecipe::StaticClass();
 		TSubclassOf<UFGRecipe> Partial = nullptr;
+		TSubclassOf<UFGRecipe> Integrated = nullptr;
 		for (TObjectIterator<UClass> It; It; ++It)
 		{
 			UClass* RClass = *It;
@@ -990,6 +1048,13 @@ namespace
 				const FString CName = LowerUnicode(PCls->GetName());
 				if (Disp == Q || CName == Q)
 				{
+					// Built-in parts of other buildings (the HUB's biomass burner) share display names
+					// with the real build-menu buildings; those answer only when nothing else matches.
+					if (CName.Contains(TEXT("integrated")))
+					{
+						if (!Integrated) Integrated = RClass;
+						continue;
+					}
 					OutRecipe = RClass;
 					OutProduct = UFGItemDescriptor::GetItemName(PCls).ToString();
 					return true;
@@ -1000,6 +1065,13 @@ namespace
 					if (Near.Num() < 8) Near.Add(UFGItemDescriptor::GetItemName(PCls).ToString());
 				}
 			}
+		}
+		if (Integrated)
+		{
+			OutRecipe = Integrated;
+			const UFGRecipe* ICDO = Integrated->GetDefaultObject<UFGRecipe>();
+			OutProduct = (ICDO && !ICDO->GetProducts().IsEmpty()) ? ItemName(ICDO->GetProducts()[0].ItemClass) : FString();
+			return true;
 		}
 		if (Partial)
 		{
@@ -1388,12 +1460,8 @@ namespace
 			}
 
 			// Apply the requested yaw through the build gun's own rotation input.
-			const float CurYaw = H->GetActorRotation().Yaw;
-			const int32 YawDiff = FMath::RoundToInt(FMath::UnwindDegrees(Yaw - CurYaw));
-			if (YawDiff != 0)
-			{
-				H->ScrollRotate(YawDiff, 1);
-			}
+			const FHitResult YawHit = bRealHit ? PlaceHit : MakePointHit(Target, nullptr, FVector::UpVector);
+			AlignHologramYaw(H, YawHit, static_cast<float>(Yaw));
 
 			// flat_z: force the hologram onto one absolute plane (level floors regardless of terrain).
 			if (bFlat)
@@ -1539,24 +1607,80 @@ namespace
 				Result = FString::Printf(TEXT("{\"target\":\"%s\",\"distance_m\":%.1f,\"apply\":false}"), *Cls, FMath::Sqrt(BestDist) / 100.0);
 				return;
 			}
-			// Interface C++ thunks (CanDismantle/Dismantle) crash due to header/game layout drift;
-			// dispatch the BlueprintCallable events via reflection instead (resolved by the game itself).
-			UFunction* DismantleFn = Target->FindFunctionChecked(FName(TEXT("Dismantle")));
-			if (!DismantleFn)
+			if (!IFGDismantleInterface::Execute_CanDismantle(Target))
 			{
-				Result = FString::Printf(TEXT("{\"error\":\"dismantle function not found\",\"class\":\"%s\"}"), *Cls);
+				Result = FString::Printf(TEXT("{\"error\":\"the game does not allow dismantling this\",\"class\":\"%s\"}"), *Cls);
 				return;
 			}
-			// Post-kill verification; optional force=true hard-destroys if the game's
-			// Dismantle event leaves the actor alive (skips refunds).
-			Target->ProcessEvent(DismantleFn, nullptr);
-			bool bDead = !IsValid(Target) || Target->IsValidLowLevelFast(true) == false;
+
+			// Refund like the build gun: the build cost and anything the building holds, from the
+			// building and the children dismantled with it, into the player's inventory, and what
+			// does not fit into a dismantle crate at the building.
+			TArray<AActor*> ToDismantle;
+			ToDismantle.Add(Target);
+			TArray<AActor*> Children;
+			IFGDismantleInterface::Execute_GetChildDismantleActors(Target, Children);
+			for (AActor* Child : Children)
+			{
+				if (Child && IsValid(Child) && Child->Implements<UFGDismantleInterface>())
+				{
+					ToDismantle.AddUnique(Child);
+				}
+			}
+			TArray<FInventoryStack> Refund;
+			for (AActor* A : ToDismantle)
+			{
+				TArray<FInventoryStack> Part;
+				IFGDismantleInterface::Execute_GetDismantleRefund(A, Part, false);
+				Refund.Append(Part);
+			}
+
+			APlayerController* PC = World->GetFirstPlayerController();
+			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+			UFGInventoryComponent* PlayerInv = Char ? Char->GetInventory() : nullptr;
+			TArray<FInventoryStack> Leftover;
+			int32 ToPlayer = 0;
+			for (const FInventoryStack& S : Refund)
+			{
+				if (!S.HasItems())
+				{
+					continue;
+				}
+				const int32 Added = PlayerInv ? PlayerInv->AddStack(S, true) : 0;
+				ToPlayer += Added;
+				if (Added < S.NumItems)
+				{
+					Leftover.Add(FInventoryStack(S.NumItems - Added, S.Item.GetItemClass()));
+				}
+			}
+			int32 ToCrate = 0;
+			if (Leftover.Num() > 0)
+			{
+				FSpawnInventoryCrateParameters CrateParams;
+				for (AActor* A : ToDismantle)
+				{
+					CrateParams.ActorsToIgnore.Add(A);
+				}
+				AFGItemPickup_Spawnable::SpawnInventoryCrate(World, Leftover, Target->GetActorLocation(), CrateParams);
+				for (const FInventoryStack& S : Leftover)
+				{
+					ToCrate += S.NumItems;
+				}
+			}
+
+			for (AActor* A : ToDismantle)
+			{
+				IFGDismantleInterface::Execute_Dismantle(A);
+			}
+			// Dismantle marks the actor for destruction; it leaves the world at the end of the frame.
+			bool bDead = !IsValid(Target) || Target->IsActorBeingDestroyed();
 			if (!bDead && bForce)
 			{
 				Target->K2_DestroyActor();
-				bDead = !IsValid(Target) || Target->IsValidLowLevelFast(true) == false;
+				bDead = !IsValid(Target) || Target->IsActorBeingDestroyed();
 			}
-			Result = FString::Printf(TEXT("{\"dismantled\":\"%s\",\"gone\":%s}"), *Cls, bDead ? TEXT("true") : TEXT("false"));
+			Result = FString::Printf(TEXT("{\"dismantled\":\"%s\",\"gone\":%s,\"children\":%d,\"refundedToPlayer\":%d,\"refundedToCrate\":%d}"),
+				*Cls, bDead ? TEXT("true") : TEXT("false"), ToDismantle.Num() - 1, ToPlayer, ToCrate);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -2809,7 +2933,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output). Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
 	{"name":"power_check","description":"Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle). Args: near_x,near_y,radius_m.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
-	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
+	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter), refunding its cost and contents like the build gun: into the player inventory, overflow into a dismantle crate. Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
 ])json";
 	static const TCHAR* ToolsJsonRailroad = LR"json(
 	,{"name":"list_trains","description":"List all trains on the railroad network: train name, self-driving status, vehicles, current stop, and configured timetable stops with rules and wait durations. Args: limit (default 50).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
