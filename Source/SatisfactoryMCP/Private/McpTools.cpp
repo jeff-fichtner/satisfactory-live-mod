@@ -47,6 +47,10 @@
 #include "Buildables/FGBuildableConveyorBelt.h"
 #include "Buildables/FGBuildableConveyorLift.h"
 #include "FGBuildGunModeDescriptor.h"
+#include "FGBlueprintSettings.h"
+#include "FGBlueprintSubsystem.h"
+#include "FGFactoryBlueprintTypes.h"
+#include "Hologram/FGBlueprintHologram.h"
 #include "Hologram/FGHologramBuildModeDescriptor.h"
 #include "Buildables/FGBuildablePipeHyper.h"
 #include "Buildables/FGBuildablePipeline.h"
@@ -1473,9 +1477,11 @@ namespace
 	FMcpToolResult ToolBuild(const TSharedPtr<FJsonObject>& Args)
 	{
 		FString Query;
-		if (!Args->TryGetStringField(TEXT("query"), Query) || Query.IsEmpty())
+		FString BlueprintName;
+		Args->TryGetStringField(TEXT("blueprint"), BlueprintName);
+		if ((!Args->TryGetStringField(TEXT("query"), Query) || Query.IsEmpty()) && BlueprintName.IsEmpty())
 		{
-			return {true, TEXT("{\"error\":\"query (product display name or class, e.g. 'Smelter' / 'Foundation') required\"}")};
+			return {true, TEXT("{\"error\":\"query (product display name or class, e.g. 'Smelter' / 'Foundation') or blueprint (a saved blueprint's name) required\"}")};
 		}
 		double X = 0, Y = 0, Z = 0, Yaw = 0;
 		if (!Args->TryGetNumberField(TEXT("x"), X) || !Args->TryGetNumberField(TEXT("y"), Y) || !Args->TryGetNumberField(TEXT("z"), Z))
@@ -1485,6 +1491,19 @@ namespace
 		const bool bHasYaw = Args->TryGetNumberField(TEXT("yaw"), Yaw);
 		FString BuildMode;
 		Args->TryGetStringField(TEXT("build_mode"), BuildMode);
+		// zoop: extra pieces along the hologram's own forward (x), right (y) and up (z) axes.
+		FIntVector Zoop(0, 0, 0);
+		bool bZoop = false;
+		const TSharedPtr<FJsonObject>* ZoopObj = nullptr;
+		if (Args->TryGetObjectField(TEXT("zoop"), ZoopObj) && ZoopObj)
+		{
+			double ZX = 0, ZY = 0, ZZ = 0;
+			(*ZoopObj)->TryGetNumberField(TEXT("x"), ZX);
+			(*ZoopObj)->TryGetNumberField(TEXT("y"), ZY);
+			(*ZoopObj)->TryGetNumberField(TEXT("z"), ZZ);
+			Zoop = FIntVector((int32)ZX, (int32)ZY, (int32)ZZ);
+			bZoop = Zoop != FIntVector::ZeroValue;
+		}
 		double FlatZ = 0;
 		const bool bFlat = Args->TryGetNumberField(TEXT("flat_z"), FlatZ);
 		bool DryRun = false;
@@ -1507,12 +1526,43 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &Query, &BuildMode, X, Y, Z, Yaw, bHasYaw, bFlat, FlatZ, bDry, DryRun, &Result]()
+		RunOnGameThread([&World, &Query, &BlueprintName, &BuildMode, Zoop, bZoop, X, Y, Z, Yaw, bHasYaw, bFlat, FlatZ, bDry, DryRun, &Result]()
 		{
 			TSubclassOf<UFGRecipe> Recipe = nullptr;
 			FString ProductName;
 			TArray<FString> Near;
-			if (!ResolveBuildRecipe(Query, Recipe, ProductName, Near))
+			// A saved blueprint is placed as the build gun places one: the session's blueprint
+			// descriptor is made the active one, then the game's shared blueprint recipe is built.
+			UFGBlueprintDescriptor* BlueprintDesc = nullptr;
+			if (!BlueprintName.IsEmpty())
+			{
+				AFGBlueprintSubsystem* Blueprints = AFGBlueprintSubsystem::Get(World);
+				BlueprintDesc = Blueprints ? Blueprints->GetBlueprintDescriptorByNameString(BlueprintName) : nullptr;
+				if (!BlueprintDesc)
+				{
+					TArray<UFGBlueprintDescriptor*> All;
+					AFGBlueprintSubsystem::GetBlueprintDescriptors(All, World);
+					const FString Key = NameKey(BlueprintName);
+					for (UFGBlueprintDescriptor* D : All)
+					{
+						if (D && Near.Num() < 12 && NameKey(D->GetBlueprintNameAsString()).Contains(Key))
+						{
+							Near.Add(D->GetBlueprintNameAsString());
+						}
+					}
+					Result = FString::Printf(TEXT("{\"error\":\"no blueprint named %s in this session\",\"nearMatches\":%s}"), *BlueprintName.ReplaceCharWithEscapedChar(), *NearJson(Near));
+					return;
+				}
+				Recipe = UFGBlueprintSettings::Get()->mBlueprintRecipeClass.LoadSynchronous();
+				if (!Recipe)
+				{
+					Result = TEXT("{\"error\":\"the game's blueprint recipe did not load\"}");
+					return;
+				}
+				Blueprints->SetActiveBlueprintHologramDescriptor(BlueprintDesc);
+				ProductName = FString::Printf(TEXT("blueprint %s"), *BlueprintDesc->GetBlueprintNameAsString().ReplaceCharWithEscapedChar());
+			}
+			else if (!ResolveBuildRecipe(Query, Recipe, ProductName, Near))
 			{
 				Result = FString::Printf(TEXT("{\"error\":\"no buildable recipe matched\",\"nearMatches\":%s}"), *NearJson(Near));
 				return;
@@ -1527,6 +1577,17 @@ namespace
 			{
 				Result = FString::Printf(TEXT("{\"error\":\"recipe %s has no hologram or spawn failed\"}"), *Recipe->GetName());
 				return;
+			}
+			if (BlueprintDesc)
+			{
+				if (AFGBlueprintHologram* BH = Cast<AFGBlueprintHologram>(H))
+				{
+					FObjectProperty* DescProp = FindFProperty<FObjectProperty>(AFGBlueprintHologram::StaticClass(), TEXT("mBlueprintDescriptor"));
+					if (!DescProp || !DescProp->GetObjectPropertyValue_InContainer(BH))
+					{
+						BH->SetBlueprintDescriptor(BlueprintDesc);
+					}
+				}
 			}
 
 			// build_mode: one of the hologram's own build modes, by name. With none given, a
@@ -1741,6 +1802,26 @@ namespace
 				const FVector FlatLoc(Target.X, Target.Y, FlatZ * 100.0);
 				H->SetHologramLocationAndRotation(MakePointHit(FlatLoc, nullptr, FVector::UpVector));
 				H->SetActorLocation(FlatLoc);
+			}
+
+			if (bZoop)
+			{
+				AFGBuildableHologram* BH = Cast<AFGBuildableHologram>(H);
+				if (!BH || !BH->CanBeZooped())
+				{
+					H->Destroy();
+					Result = FString::Printf(TEXT("{\"error\":\"%s cannot be zooped\"}"), *ProductName);
+					return;
+				}
+				const int32 Longest = FMath::Max3(FMath::Abs(Zoop.X), FMath::Abs(Zoop.Y), FMath::Abs(Zoop.Z)) + 1;
+				const int32 GameMax = BH->GetMaxZoopAmount();
+				if (Longest > GameMax)
+				{
+					BH->SetMaxZoopAmount(Longest);
+				}
+				BH->SetZoopAmount(Zoop);
+				ModesJson += FString::Printf(TEXT(",\"zoop\":{\"asked\":[%d,%d,%d],\"instances\":%d,\"gameMax\":%d}"),
+					Zoop.X, Zoop.Y, Zoop.Z, BH->GetZoopInstanceTransforms().Num(), GameMax);
 			}
 
 			// Conveyor/pipeline attachments (splitters, mergers) must snap onto an existing
@@ -3735,7 +3816,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"save_game","description":"Save the running game as a new save in the current session, named like the player's own saves (<session>_DDMMYY-HHMMSS). It becomes the newest save (the main menu's Continue loads it); earlier saves are untouched. Waits until the save is written. No args.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
-	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing). Miners and other extractors snap to the nearest resource node within 120 m of x,y (a free one first) and yaw turns them on it; a node under a destructible rock is refused with coveredBy. build_mode (optional): one of the hologram's own build modes by name (replies list buildModes when there are several); with none given, a hologram that would start on a lift starts on the floor. Splitters, mergers and pipe attachments snap onto the belt, lift or pipe nearest x,y,z within 2 m (reply: snappedTo, snapAt), and otherwise stand where aimed.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"},"build_mode":{"type":"string"}},"required":["query","x","y","z"]}},
+	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing). Miners and other extractors snap to the nearest resource node within 120 m of x,y (a free one first) and yaw turns them on it; a node under a destructible rock is refused with coveredBy. build_mode (optional): one of the hologram's own build modes by name (replies list buildModes when there are several); with none given, a hologram that would start on a lift starts on the floor. Splitters, mergers and pipe attachments snap onto the belt, lift or pipe nearest x,y,z within 2 m (reply: snappedTo, snapAt), and otherwise stand where aimed. blueprint (instead of query): place a saved blueprint of this session by name (see blueprints), with the same yaw, grid, flat_z, dry_run and build_mode; its cost comes from the player's inventory. zoop {x,y,z}: extra copies along the piece's own forward, right and up axes (negative for the other way), as the build gun's zoop; the game's per-zoop limit is raised when asked for more (reply: zoop asked, instances, gameMax).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"},"build_mode":{"type":"string"},"blueprint":{"type":"string"},"zoop":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}}}},"required":["x","y","z"]}},
 	{"name":"build_belt","description":"Lay a line like a player: a conveyor belt or lift, pipe, hypertube or railway track, chosen by query. The hologram snaps to a connector near from_* and near to_* (a belt starts at an OUTPUT and ends at an INPUT; pipes, hypertubes and tracks take any free end). With no connector near from_*, the line starts on the surface below that point; with none near to_*, it ends free at that point. The game routes the spline (bends, inclines, supports) and connects the ends itself. The reply gives kind, from and to (null where the end was free) and connectedAfter. Same as build_line. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate points the belt passes through at that height; a pole stands on the ground below each), max_steps (default 10), dry_run (bool). Every reply includes path: the spline points, length and poles as planned, so a dry run shows where the belt would run.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
