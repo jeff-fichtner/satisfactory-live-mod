@@ -448,9 +448,9 @@ namespace
 		bool bIncludeEmpty = false;
 		Args->TryGetBoolField(TEXT("include_empty"), bIncludeEmpty);
 		double NX = 0, NY = 0, NZ = 0;
-		const bool bNear = Args->TryGetNumberField(TEXT("near_x"), NX)
-			&& Args->TryGetNumberField(TEXT("near_y"), NY)
-			&& Args->TryGetNumberField(TEXT("near_z"), NZ);
+		const bool bNear = Args->TryGetNumberField(TEXT("near_x"), NX) && Args->TryGetNumberField(TEXT("near_y"), NY);
+		// Without a height the radius is flat, as in find_buildables.
+		const bool bNearZ = bNear && Args->TryGetNumberField(TEXT("near_z"), NZ);
 		double Radius = 200.0;
 		Args->TryGetNumberField(TEXT("radius_m"), Radius);
 
@@ -460,21 +460,17 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, Limit, bIncludeEmpty, bNear, NX, NY, NZ, Radius, &Result]()
+		RunOnGameThread([&World, Limit, bIncludeEmpty, bNear, bNearZ, NX, NY, NZ, Radius, &Result]()
 		{
 			const FVector Center(NX * 100.0, NY * 100.0, NZ * 100.0);
-			TArray<TSharedPtr<FJsonValue>> Items;
-			int32 Total = 0;
+			struct FFound { AFGBuildableStorage* Storage; double Dist; TArray<FInventoryStack> Stacks; };
+			TArray<FFound> Found;
 			for (TActorIterator<AFGBuildableStorage> It(World); It; ++It)
 			{
 				if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
 				const FVector Loc = (*It)->GetActorLocation();
-				if (bNear && FVector::Dist(Loc, Center) > Radius * 100.0)
-				{
-					continue;
-				}
-				++Total;
-				if (Items.Num() >= Limit)
+				const double Dist = !bNear ? 0.0 : (bNearZ ? FVector::Dist(Loc, Center) : FVector::Dist2D(Loc, Center));
+				if (Dist > Radius * 100.0)
 				{
 					continue;
 				}
@@ -490,11 +486,30 @@ namespace
 				{
 					continue;
 				}
+				Found.Add({*It, Dist, MoveTemp(Stacks)});
+			}
+			if (bNear)
+			{
+				Found.Sort([](const FFound& A, const FFound& B) { return A.Dist < B.Dist; });
+			}
+			TArray<TSharedPtr<FJsonValue>> Items;
+			for (const FFound& F : Found)
+			{
+				if (Items.Num() >= Limit)
+				{
+					break;
+				}
+				const TArray<FInventoryStack>& Stacks = F.Stacks;
+				const FVector Loc = F.Storage->GetActorLocation();
 				TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
-				J->SetStringField(TEXT("class"), (*It)->GetClass()->GetName());
+				J->SetStringField(TEXT("class"), F.Storage->GetClass()->GetName());
 				J->SetNumberField(TEXT("x"), Loc.X / 100.0);
 				J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
 				J->SetNumberField(TEXT("z"), Loc.Z / 100.0);
+				if (bNear)
+				{
+					J->SetNumberField(TEXT("distance_m"), F.Dist / 100.0);
+				}
 				J->SetArrayField(TEXT("items"), StacksToJson(Stacks));
 				TMap<TSubclassOf<UFGItemDescriptor>, int32> Sums;
 				for (const FInventoryStack& S : Stacks)
@@ -513,7 +528,7 @@ namespace
 				Items.Add(MakeShared<FJsonValueObject>(J));
 			}
 			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
-			Root->SetNumberField(TEXT("totalStorages"), Total);
+			Root->SetNumberField(TEXT("totalStorages"), Found.Num());
 			Root->SetArrayField(TEXT("storages"), Items);
 			Result = FinishJson(Root);
 		});
@@ -527,10 +542,12 @@ namespace
 		{
 			return {true, TEXT("{\"error\":\"x,y,z (meters) required\"}")};
 		}
-		FString Product;
-		if (!Args->TryGetStringField(TEXT("product"), Product) || Product.IsEmpty())
+		FString Product, RecipeName;
+		Args->TryGetStringField(TEXT("product"), Product);
+		Args->TryGetStringField(TEXT("recipe"), RecipeName);
+		if (Product.IsEmpty() == RecipeName.IsEmpty())
 		{
-			return {true, TEXT("{\"error\":\"product (localized substring) required\"}")};
+			return {true, TEXT("{\"error\":\"give one of product (an item name) or recipe (a recipe name, such as 'Alternate: Cast Screw' or 'Cast Screw')\"}")};
 		}
 		double Radius = 10.0;
 		Args->TryGetNumberField(TEXT("radius_m"), Radius);
@@ -541,7 +558,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, X, Y, Z, Radius, &Product, &Result]()
+		RunOnGameThread([&World, X, Y, Z, Radius, &Product, &RecipeName, &Result]()
 		{
 			const FVector C(X * 100.0, Y * 100.0, Z * 100.0);
 			AFGBuildableFactory* Mach = nullptr;
@@ -565,36 +582,78 @@ namespace
 			}
 			TArray<TSubclassOf<UFGRecipe>> Available;
 			Manu->GetAvailableRecipes(Available);
-			const FString PF = LowerUnicode(Product);
-			FString ChosenName, Candidates;
+			const FString AltPrefix = TEXT("alternate: ");
+			auto NameOf = [](TSubclassOf<UFGRecipe> RC) { return UFGRecipe::GetRecipeName(RC).ToString(); };
+			auto IsAlternate = [&AltPrefix, &NameOf](TSubclassOf<UFGRecipe> RC) { return LowerUnicode(NameOf(RC)).StartsWith(AltPrefix); };
+			// The best match ranks lowest; a recipe that does not match at all is left out.
+			auto Rank = [&](TSubclassOf<UFGRecipe> RC) -> int32
+			{
+				const FString RN = LowerUnicode(NameOf(RC));
+				if (!RecipeName.IsEmpty())
+				{
+					const FString Want = LowerUnicode(RecipeName);
+					const FString Bare = RN.StartsWith(AltPrefix) ? RN.Mid(AltPrefix.Len()) : RN;
+					if (RN == Want) return 0;
+					if (Bare == Want) return 1;
+					return RN.Contains(Want) ? 2 : -1;
+				}
+				// By product: the item's exact name before a name that only contains it ("Wire" is
+				// not "Quickwire"), and the standard recipe, named for its product, before an
+				// alternate.
+				const FString Want = LowerUnicode(Product);
+				int32 Best = -1;
+				for (const FItemAmount& P : UFGRecipe::GetProducts(RC))
+				{
+					const FString PN = LowerUnicode(ItemName(P.ItemClass));
+					const int32 R = PN == Want ? 0 : (PN.Contains(Want) ? 3 : -1);
+					if (R >= 0 && (Best < 0 || R < Best)) Best = R;
+				}
+				if (Best < 0) return -1;
+				return Best + (RN == Want ? 0 : (IsAlternate(RC) ? 2 : 1));
+			};
 			TSubclassOf<UFGRecipe> Chosen = nullptr;
+			int32 ChosenRank = -1;
+			TArray<FString> Tied;
 			for (TSubclassOf<UFGRecipe> RC : Available)
 			{
-				const UFGRecipe* RCD0 = RC ? RC.GetDefaultObject() : nullptr;
-				if (!RCD0) continue;
-				for (const FItemAmount& P : RCD0->GetProducts())
+				if (!RC) continue;
+				const int32 R = Rank(RC);
+				if (R < 0) continue;
+				if (ChosenRank < 0 || R < ChosenRank)
 				{
-					const FString PN = ItemName(P.ItemClass);
-					if (LowerUnicode(PN).Contains(PF))
-					{
-						Chosen = RC; ChosenName = PN; break;
-					}
+					Chosen = RC; ChosenRank = R; Tied.Reset();
 				}
-				if (Chosen) break;
+				if (R == ChosenRank) Tied.Add(NameOf(RC));
 			}
+			auto Quoted = [](const TArray<FString>& Names)
+			{
+				FString S;
+				for (const FString& N : Names) { S += (S.IsEmpty() ? TEXT("\"") : TEXT(",\"")) + N.Replace(TEXT("\""), TEXT("'")) + TEXT("\""); }
+				return S;
+			};
 			if (!Chosen)
 			{
+				TArray<FString> All;
 				for (TSubclassOf<UFGRecipe> RC : Available)
 				{
-					const UFGRecipe* RCD0 = RC ? RC.GetDefaultObject() : nullptr;
-					if (!RCD0) continue;
-					for (const FItemAmount& P : RCD0->GetProducts()) { Candidates += ItemName(P.ItemClass) + TEXT("; "); }
+					if (RC) All.Add(NameOf(RC));
 				}
-				Result = FString::Printf(TEXT("{\"error\":\"product not in machine recipes\",\"available\":[\"%s\"]}"), *Candidates);
+				Result = FString::Printf(TEXT("{\"error\":\"no recipe of this machine matches\",\"recipes\":[%s]}"), *Quoted(All));
+				return;
+			}
+			if (Tied.Num() > 1)
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"more than one recipe matches equally\",\"matches\":[%s]}"), *Quoted(Tied));
 				return;
 			}
 			Manu->SetRecipe(Chosen);
-			Result = FString::Printf(TEXT("{\"recipeSet\":true,\"machine\":\"%s\",\"product\":\"%s\"}"), *Mach->GetClass()->GetName(), *ChosenName);
+			FString Products;
+			for (const FItemAmount& P : UFGRecipe::GetProducts(Chosen))
+			{
+				Products += (Products.IsEmpty() ? TEXT("") : TEXT(", ")) + ItemName(P.ItemClass);
+			}
+			Result = FString::Printf(TEXT("{\"recipeSet\":true,\"machine\":\"%s\",\"recipe\":\"%s\",\"recipeClass\":\"%s\",\"product\":\"%s\"}"),
+				*Mach->GetClass()->GetName(), *NameOf(Chosen).Replace(TEXT("\""), TEXT("'")), *Chosen->GetPathName(), *Products);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -3000,14 +3059,18 @@ namespace
 		Args->TryGetNumberField(TEXT("radius_m"), Radius);
 		bool bStartArg = false;
 		Args->TryGetBoolField(TEXT("start"), bStartArg);
+		int32 Limit = 30;
+		Args->TryGetNumberField(TEXT("limit"), Limit);
+		Limit = FMath::Clamp(Limit, 1, 1000);
 		const double R2 = Radius * 100.0;
 		UWorld* World = GetGameWorld();
 		if (!World) return FMcpToolResult{false, TEXT("{\"error\":\"no active game world\"}")};
 		FString Result;
-		RunOnGameThread([&World, NX, NY, R2, bStartArg, &Result]()
+		RunOnGameThread([&World, NX, NY, R2, bStartArg, Limit, &Result]()
 		{
 			FString Gens, Comps;
-			int32 GenN = 0, CompN = 0;
+			const FVector2D Center(NX * 100.0, NY * 100.0);
+			auto FlatDist = [&Center](const AActor* A) { return FVector2D::Distance(FVector2D(A->GetActorLocation()), Center); };
 			auto SocketStr = [](AActor* A) -> FString
 			{
 				FString S;
@@ -3023,14 +3086,30 @@ namespace
 				}
 				return S;
 			};
+			// Nearest first, at most Limit of each kind; the totals count every one in range.
+			TArray<TPair<double, AFGBuildableGenerator*>> GenFound;
 			for (TActorIterator<AFGBuildableGenerator> It(World); It; ++It)
 			{
 				if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
-				AFGBuildableGenerator* G = *It;
-				if (!G || !IsValid(G) || G->IsValidLowLevelFast(true) == false) continue;
+				const double D = FlatDist(*It);
+				if (D <= R2) GenFound.Add({D, *It});
+			}
+			GenFound.Sort([](const TPair<double, AFGBuildableGenerator*>& A, const TPair<double, AFGBuildableGenerator*>& B) { return A.Key < B.Key; });
+			TArray<TPair<double, UFGPowerInfoComponent*>> CompFound;
+			for (TObjectIterator<UFGPowerInfoComponent> It; It; ++It)
+			{
+				UFGPowerInfoComponent* C = *It;
+				if (!C || !IsValid(C) || C->IsValidLowLevelFast(true) == false) continue;
+				AActor* Ow = C->GetOwner();
+				if (!Ow || !IsValid(Ow) || Ow->GetWorld() != World) continue;
+				const double D = FlatDist(Ow);
+				if (D <= R2) CompFound.Add({D, C});
+			}
+			CompFound.Sort([](const TPair<double, UFGPowerInfoComponent*>& A, const TPair<double, UFGPowerInfoComponent*>& B) { return A.Key < B.Key; });
+			for (int32 i = 0; i < GenFound.Num() && i < Limit; ++i)
+			{
+				AFGBuildableGenerator* G = GenFound[i].Value;
 				const FVector L = G->GetActorLocation();
-				const double DX = L.X - NX * 100.0, DY = L.Y - NY * 100.0;
-				if (DX * DX + DY * DY > R2 * R2) continue;
 				bool bCan = false; float Cap = -1.f; bool bHasFuel = false; float FuelAmt = -1.f;
 				if (UFunction* F = G->FindFunctionChecked(FName(TEXT("CanStartPowerProduction")))) G->ProcessEvent(F, &bCan);
 				if (UFunction* F2 = G->FindFunctionChecked(FName(TEXT("GetPowerProductionCapacity")))) G->ProcessEvent(F2, &Cap);
@@ -3045,29 +3124,24 @@ namespace
 				if (!Gens.IsEmpty()) Gens += TEXT(",");
 				Gens += FString::Printf(TEXT("{\"class\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"canStart\":%s,\"capacity\":%.1f,\"hasFuel\":%s,\"fuelAmount\":%.1f,\"sockets\":[%s]}"),
 					*G->GetClass()->GetName(), L.X / 100.0, L.Y / 100.0, *CanStr, Cap, *FuelStr, FuelAmt, *SocketStr(G));
-				if (++GenN >= 6) break;
 			}
-			for (TObjectIterator<UFGPowerInfoComponent> It; It; ++It)
+			for (int32 i = 0; i < CompFound.Num() && i < Limit; ++i)
 			{
-				UFGPowerInfoComponent* C = *It;
-				if (!C || !IsValid(C) || C->IsValidLowLevelFast(true) == false) continue;
-				if (!C || !IsValid(C)) continue;
+				UFGPowerInfoComponent* C = CompFound[i].Value;
 				AActor* Ow = C->GetOwner();
-				if (!Ow || !IsValid(Ow)) continue;
 				const FVector L = Ow->GetActorLocation();
-				const double DX = L.X - NX * 100.0, DY = L.Y - NY * 100.0;
-				if (DX * DX + DY * DY > R2 * R2) continue;
 				float Actual = -1.f, Target = -1.f;
 				if (UFunction* F = C->FindFunctionChecked(FName(TEXT("GetActualConsumption")))) C->ProcessEvent(F, &Actual);
 				if (UFunction* F2 = C->FindFunctionChecked(FName(TEXT("GetTargetConsumption")))) C->ProcessEvent(F2, &Target);
 				UObject* Circ = nullptr;
 				if (UFunction* F3 = C->FindFunctionChecked(FName(TEXT("GetPowerCircuit")))) C->ProcessEvent(F3, &Circ);
 				if (!Comps.IsEmpty()) Comps += TEXT(",");
-				Comps += FString::Printf(TEXT("{\"owner\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"actual\":%.2f,\"target\":%.2f,\"net\":%s,\"sockets\":[%s]}"),
-					*Ow->GetClass()->GetName(), L.X / 100.0, L.Y / 100.0, Actual, Target, Circ ? TEXT("true") : TEXT("false"), *SocketStr(Ow));
-				if (++CompN >= 30) break;
+				Comps += FString::Printf(TEXT("{\"owner\":\"%s\",\"object\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"distance_m\":%.1f,\"actual\":%.2f,\"target\":%.2f,\"net\":%s,\"hasPower\":%s,\"fuseTriggered\":%s,\"sockets\":[%s]}"),
+					*Ow->GetClass()->GetName(), *Ow->GetPathName(), L.X / 100.0, L.Y / 100.0, CompFound[i].Key / 100.0, Actual, Target,
+					Circ ? TEXT("true") : TEXT("false"), C->HasPower() ? TEXT("true") : TEXT("false"), C->IsFuseTriggered() ? TEXT("true") : TEXT("false"), *SocketStr(Ow));
 			}
-			Result = FString::Printf(TEXT("{\"generators\":[%s],\"powerConsumers\":[%s]}"), *Gens, *Comps);
+			Result = FString::Printf(TEXT("{\"totalGenerators\":%d,\"totalConsumers\":%d,\"generators\":[%s],\"powerConsumers\":[%s]}"),
+				GenFound.Num(), CompFound.Num(), *Gens, *Comps);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -4141,8 +4215,8 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_buildables_summary","description":"Histogram of all built objects grouped by class name, sorted by count.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters): class, position, yaw, object path (actors), distance_m when a point is given; nearest first. Includes lightweight pieces (foundations, walls, catwalks; marked lightweight: true) at their real positions. Args: name (string), near_x/near_y (numbers: the point), near_z (optional: without it the radius is measured flat), radius_m (default 100), limit (default 50), include_lightweight (default true).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"},"include_lightweight":{"type":"boolean"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
-	{"name":"list_storages","description":"Storage containers with contents: items (one entry per inventory slot) and totals (one per item). Args: limit (default 25), include_empty (bool), near_x/near_y/near_z + radius_m filter.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"},"include_empty":{"type":"boolean"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"}}}},
-	{"name":"set_recipe","description":"Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z","product"]}},
+	{"name":"list_storages","description":"Storage containers with contents: items (one entry per inventory slot) and totals (one per item). With a point, nearest first, each with distance_m. totalStorages counts every one that qualifies, listed or not. Args: limit (default 25), include_empty (bool), near_x/near_y + radius_m (default 200) filter, near_z optional (without it the radius is flat).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"},"include_empty":{"type":"boolean"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"}}}},
+	{"name":"set_recipe","description":"Set the recipe of the manufacturer nearest a point, by product or by recipe name, among the recipes the machine has. product: the item's exact name wins over a name that only contains it, and the standard recipe over an alternate. recipe: the recipe's name, with or without 'Alternate: ' ('Cast Screw'), else a part of it. Equal matches are refused with the list; no match lists the machine's recipes. The reply names the recipe, its class and its products. Args: x,y,z (meters), product or recipe, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"recipe":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z"]}},
 	{"name":"get_ground_z","description":"Terrain/building surface Z (meters) at x,y via down-ward trace. Args: x,y (meters).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}},
 	{"name":"get_resource_nodes","description":"Resource nodes: resource name, purity (Impure/Normal/Pure), location in meters. Args: limit (default 60).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
 	{"name":"list_recipes","description":"Game crafting/build recipes (products + ingredients with display names; buildable recipes marked with hologram class). Args: item (substring filter on product names, e.g. 'conveyor'), limit (default 40).","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"limit":{"type":"integer"}}}},
@@ -4164,7 +4238,7 @@ FString FMcpTools::GetToolsListJson()
 	static const TCHAR* ToolsJsonB = LR"json(
 	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output). Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
-	{"name":"power_check","description":"Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle). Args: near_x,near_y,radius_m.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
+	{"name":"power_check","description":"Power diagnostics near a point (flat radius), nearest first: generators (canStart, capacity MW, fuel) and consumers (object path, distance_m, actual vs target consumption MW, net: on a circuit, hasPower, fuseTriggered). totalGenerators and totalConsumers count every one in range, listed or not. Args: near_x,near_y, radius_m (default 80), limit (of each list, default 30, at most 1000), start (bool: start the listed generators).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"},"start":{"type":"boolean"}},"required":["near_x","near_y"]}},
 	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter), refunding its cost and contents like the build gun: into the player inventory, overflow into a dismantle crate. Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
 ])json";
 	static const TCHAR* ToolsJsonRailroad = LR"json(
