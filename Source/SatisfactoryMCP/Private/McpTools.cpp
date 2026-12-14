@@ -13,6 +13,8 @@
 #include "EngineUtils.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 
 #include "FGCharacterPlayer.h"
 #include "FGHealthComponent.h"
@@ -31,6 +33,8 @@
 #include "FGBuildableSubsystem.h" // FNetConstructionID lives here
 #include "FGLightweightBuildableSubsystem.h"
 #include "FGGamePhaseManager.h"
+#include "FGGameState.h"
+#include "FGSaveSession.h"
 #include "Buildables/FGBuildableFactory.h"
 #include "Buildables/FGBuildableManufacturer.h"
 #include "FGFactoryConnectionComponent.h"
@@ -2464,8 +2468,14 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 
+		// Optional view direction in degrees: yaw 0 looks along +X, -90 along -Y (north);
+		// pitch is positive upward.
+		double Yaw = 0, Pitch = 0;
+		const bool bYaw = Args->TryGetNumberField(TEXT("yaw"), Yaw);
+		const bool bPitch = Args->TryGetNumberField(TEXT("pitch"), Pitch);
+
 		FString Result;
-		RunOnGameThread([&World, X, Y, Z, &Result]()
+		RunOnGameThread([&World, X, Y, Z, bYaw, Yaw, bPitch, Pitch, &Result]()
 		{
 			APlayerController* PC = World->GetFirstPlayerController();
 			APawn* Pawn = PC ? PC->GetPawn() : nullptr;
@@ -2477,6 +2487,32 @@ namespace
 			const FVector Target(X * 100.0, Y * 100.0, Z * 100.0);
 			FHitResult Hit;
 			const bool bOk = Pawn->K2_SetActorLocation(Target, false, Hit, true);
+
+			// A move carries no fall speed with it, so repeated moves to hold a viewpoint in
+			// the air never build up a hard landing.
+			if (ACharacter* Character = Cast<ACharacter>(Pawn))
+			{
+				if (UCharacterMovementComponent* Movement = Character->GetCharacterMovement())
+				{
+					Movement->Velocity = FVector::ZeroVector;
+				}
+			}
+
+			if (bYaw || bPitch)
+			{
+				FRotator View = PC->GetControlRotation();
+				if (bYaw)
+				{
+					View.Yaw = Yaw;
+				}
+				if (bPitch)
+				{
+					View.Pitch = Pitch;
+				}
+				View.Roll = 0.0;
+				PC->SetControlRotation(View);
+			}
+
 			Result = bOk ? TEXT("{\"ok\":true}") : TEXT("{\"error\":\"move blocked\"}");
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -2610,6 +2646,72 @@ FMcpToolResult ToolSetPhase(const TSharedPtr<FJsonObject>& Args)
 			bOk ? TEXT("true") : TEXT("false"), (int32)Index, After);
 	});
 	return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+}
+
+// Saves the running game as a new save in the current session, named the way the game names a
+// player's own saves (<session>_DDMMYY-HHMMSS). It becomes the newest save, so the main menu's
+// Continue loads it, and every earlier save stays as it was.
+FMcpToolResult ToolSaveGame(const TSharedPtr<FJsonObject>& Args)
+{
+	UWorld* World = GetGameWorld();
+	if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+
+	struct FSaveOutcome
+	{
+		std::atomic<bool> bDone{false};
+		bool bOk = false;
+		FString Error;
+	};
+	const TSharedRef<FSaveOutcome, ESPMode::ThreadSafe> Outcome = MakeShared<FSaveOutcome, ESPMode::ThreadSafe>();
+	FString SaveName;
+	FString StartError;
+	const bool bRan = RunOnGameThread([&World, &SaveName, &StartError, Outcome]()
+	{
+		UFGSaveSession* Session = UFGSaveSession::Get(World);
+		const AFGGameState* GameState = World->GetGameState<AFGGameState>();
+		if (!Session || !GameState)
+		{
+			StartError = TEXT("save system unavailable");
+			return;
+		}
+		if (Session->HasSaveGameOperationPending())
+		{
+			StartError = TEXT("a save is already in progress");
+			return;
+		}
+		const FString SessionName = GameState->GetSessionName();
+		if (SessionName.IsEmpty())
+		{
+			StartError = TEXT("the game has no session name");
+			return;
+		}
+		SaveName = FString::Printf(TEXT("%s_%s"), *SessionName, *FDateTime::Now().ToString(TEXT("%d%m%y-%H%M%S")));
+		Session->SaveGame(SaveName, FOnSaveGameComplete::CreateLambda([Outcome](bool bSuccess, const FText& Error, void*)
+		{
+			Outcome->bOk = bSuccess;
+			Outcome->Error = Error.ToString();
+			Outcome->bDone.store(true);
+		}), nullptr);
+	});
+	if (!bRan) return {true, TEXT("{\"error\":\"game thread timeout\"}")};
+	if (!StartError.IsEmpty()) return {true, FString::Printf(TEXT("{\"error\":\"%s\"}"), *StartError)};
+
+	// The game writes the save at the end of the frame and finishes it in the background.
+	const double Start = FPlatformTime::Seconds();
+	while (!Outcome->bDone.load() && FPlatformTime::Seconds() - Start < 60.0)
+	{
+		FPlatformProcess::Sleep(0.05f);
+	}
+	if (!Outcome->bDone.load())
+	{
+		return {true, FString::Printf(TEXT("{\"error\":\"the save did not finish within 60 s\",\"save\":\"%s\"}"), *SaveName)};
+	}
+	if (!Outcome->bOk)
+	{
+		return {true, FString::Printf(TEXT("{\"error\":\"the game reported the save failed\",\"save\":\"%s\",\"reason\":\"%s\"}"),
+			*SaveName, *Outcome->Error.ReplaceCharWithEscapedChar())};
+	}
+	return {false, FString::Printf(TEXT("{\"saved\":\"%s\",\"seconds\":%.1f}"), *SaveName, FPlatformTime::Seconds() - Start)};
 }
 
 
@@ -2956,7 +3058,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_ground_z","description":"Terrain/building surface Z (meters) at x,y via down-ward trace. Args: x,y (meters).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}},
 	{"name":"get_resource_nodes","description":"Resource nodes: resource name, purity (Impure/Normal/Pure), location in meters. Args: limit (default 60).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
 	{"name":"list_recipes","description":"Game crafting/build recipes (products + ingredients with display names; buildable recipes marked with hologram class). Args: item (substring filter on product names, e.g. 'conveyor'), limit (default 40).","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"limit":{"type":"integer"}}}},
-	{"name":"teleport_player","description":"Teleport the player to x,y,z in meters.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"]}},
+	{"name":"teleport_player","description":"Teleport the player to x,y,z in meters, with no fall speed carried over. Optional yaw and pitch (degrees) set where the camera looks: yaw 0 = +X (east), -90 = -Y (north), 90 = +Y (south); pitch positive looks up.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"pitch":{"type":"number"}},"required":["x","y","z"]}},
 	{"name":"lightweight_convert","description":"Convert lightweight instanced buildables (foundations!) into real actors within radius of a point.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y","z"]}},
 	{"name":"lightweight_list","description":"List lightweight instanced buildables (foundations/walls) near x,y within radius_m: class, index, position.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y"]}},
 	{"name":"lightweight_remove","description":"Remove lightweight instanced buildables near x,y within radius_m (cleanup).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y"]}},
@@ -2964,6 +3066,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"move_buildable","description":"Move the nearest buildable whose class contains 'name' (from near_x/y/z within radius_m) to x,y,z. Useful for relocating stasis-parked buildables. Args: name, near_x,near_y,near_z, radius_m, x,y,z.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["name","x","y","z"]}},
 )json";
 	static const TCHAR* ToolsJsonA2 = LR"json(
+	{"name":"save_game","description":"Save the running game as a new save in the current session, named like the player's own saves (<session>_DDMMYY-HHMMSS). It becomes the newest save (the main menu's Continue loads it); earlier saves are untouched. Waits until the save is written. No args.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
@@ -3104,6 +3207,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("set_phase"))
 	{
 		return ToolSetPhase(Args);
+	}
+	if (ToolName == TEXT("save_game"))
+	{
+		return ToolSaveGame(Args);
 	}
 	if (ToolName == TEXT("list_trains"))
 	{
