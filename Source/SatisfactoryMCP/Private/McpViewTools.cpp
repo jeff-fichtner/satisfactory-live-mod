@@ -6,6 +6,7 @@
 #include "McpToolRegistry.h"
 
 #include "Camera/PlayerCameraManager.h"
+#include "CollisionQueryParams.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -94,6 +95,8 @@ namespace
 		}
 		bool bShowUi = false;
 		Args->TryGetBoolField(TEXT("ui"), bShowUi);
+		double MaxWidth = 1280;
+		McpGame::ReadNumber(Args, TEXT("max_width"), MaxWidth);
 
 		struct FCapture
 		{
@@ -148,6 +151,16 @@ namespace
 			return McpGame::Error(TEXT("the game did not deliver a screenshot within 10 s"));
 		}
 		Info->SetBoolField(TEXT("ui"), bShowUi);
+		Info->SetNumberField(TEXT("screenWidth"), Capture->Width);
+		Info->SetNumberField(TEXT("screenHeight"), Capture->Height);
+		const int32 Limit = static_cast<int32>(MaxWidth);
+		if (Limit > 0 && Capture->Width > Limit)
+		{
+			const int32 SmallHeight = FMath::Max(1, FMath::RoundToInt(static_cast<double>(Capture->Height) * Limit / Capture->Width));
+			TArray<FColor> Small;
+			FImageUtils::ImageResize(Capture->Width, Capture->Height, Capture->Pixels, Limit, SmallHeight, Small, false);
+			return Deliver(TEXT("screen"), Limit, SmallHeight, Small, Info);
+		}
 		return Deliver(TEXT("screen"), Capture->Width, Capture->Height, Capture->Pixels, Info);
 	}
 
@@ -173,6 +186,14 @@ namespace
 		McpGame::ReadNumber(Args, TEXT("frames"), Frames);
 		double Exposure = 0;
 		const bool bExposure = McpGame::ReadNumber(Args, TEXT("exposure_bias"), Exposure);
+		double Distance = 0;
+		const bool bDistance = McpGame::ReadNumber(Args, TEXT("distance"), Distance);
+		bool bClearLine = true;
+		Args->TryGetBoolField(TEXT("clear_line"), bClearLine);
+		if (bDistance && !bLookAt)
+		{
+			return McpGame::Error(TEXT("distance places the camera around look_x,look_y,look_z, which are missing"));
+		}
 		if (Width < 16 || Height < 16 || Width > 7680 || Height > 4320)
 		{
 			return McpGame::Error(TEXT("width and height must be between 16x16 and 7680x4320"));
@@ -187,17 +208,25 @@ namespace
 		FVector CamLocation;
 		FRotator CamRotation;
 		double CamFov = Fov;
+		FVector MovedFrom = FVector::ZeroVector;
+		bool bMoved = false;
 		FString SetupError;
 		const bool bSetUp = McpGame::RunOnGameThread([&]()
 		{
 			const APlayerController* Pc = World->GetFirstPlayerController();
 			const APlayerCameraManager* PlayerCam = Pc ? Pc->PlayerCameraManager.Get() : nullptr;
-			if (!bPlaced && !PlayerCam)
+			if (!bPlaced && !bDistance && !PlayerCam)
 			{
 				SetupError = TEXT("no position given and no player camera to look from");
 				return;
 			}
-			CamLocation = bPlaced ? Location : PlayerCam->GetCameraLocation();
+			CamLocation = bPlaced ? Location : (PlayerCam ? PlayerCam->GetCameraLocation() : FVector::ZeroVector);
+			if (bDistance && !bPlaced)
+			{
+				// Around the target: from the direction yaw/pitch point to (default: from the south, 20 degrees up).
+				const FRotator Toward(bPitch ? Pitch : -20.0, bYaw ? Yaw : -90.0, 0.0);
+				CamLocation = LookAt - Toward.Vector() * McpGame::ToCm(Distance);
+			}
 			CamRotation = PlayerCam ? PlayerCam->GetCameraRotation() : FRotator::ZeroRotator;
 			if (bPlaced)
 			{
@@ -207,9 +236,31 @@ namespace
 			{
 				CamRotation = (LookAt - CamLocation).Rotation();
 			}
-			if (bYaw) CamRotation.Yaw = Yaw;
-			if (bPitch) CamRotation.Pitch = Pitch;
+			if (!(bDistance && !bPlaced))
+			{
+				if (bYaw) CamRotation.Yaw = Yaw;
+				if (bPitch) CamRotation.Pitch = Pitch;
+			}
 			CamRotation.Roll = 0;
+			if (bLookAt && bClearLine)
+			{
+				// Anything between the target and the camera would fill the picture: the camera moves
+				// in front of it, half a metre toward the target.
+				FCollisionQueryParams Query(SCENE_QUERY_STAT(McpViewLine), true);
+				if (Pc && Pc->GetPawn())
+				{
+					Query.AddIgnoredActor(Pc->GetPawn());
+				}
+				FHitResult Hit;
+				const FVector Away = (CamLocation - LookAt).GetSafeNormal();
+				const FVector From = LookAt + Away * 50.0;
+				if (World->LineTraceSingleByChannel(Hit, From, CamLocation, ECC_Visibility, Query))
+				{
+					MovedFrom = CamLocation;
+					bMoved = true;
+					CamLocation = Hit.Location - Away * 50.0;
+				}
+			}
 			if (!bFov && !bPlaced && PlayerCam)
 			{
 				CamFov = PlayerCam->GetFOVAngle();
@@ -293,6 +344,10 @@ namespace
 		const TSharedRef<FJsonObject> Info = MakeShared<FJsonObject>();
 		Info->SetObjectField(TEXT("camera"), CameraToJson(CamLocation, CamRotation, CamFov));
 		Info->SetNumberField(TEXT("frames"), FrameCount);
+		if (bMoved)
+		{
+			Info->SetObjectField(TEXT("movedInFrontOfBlockFrom"), McpGame::PointToJson(MovedFrom));
+		}
 		if (bExposure)
 		{
 			Info->SetNumberField(TEXT("exposure_bias"), Exposure);
@@ -302,11 +357,11 @@ namespace
 
 	FMcpToolRegistrar RegisterScreenshot({
 		TEXT("screenshot"),
-		LR"json({"name":"screenshot","description":"Picture of the player's screen as the game renders it now, returned as an image. Args: ui (bool, default false: include the HUD and menus). Also kept as a PNG under Saved/Screenshots/MCP (path returned) with a line in index.jsonl there.","inputSchema":{"type":"object","properties":{"ui":{"type":"boolean"}}}})json",
+		LR"json({"name":"screenshot","description":"Picture of the player's screen as the game renders it now, returned as an image. Args: ui (bool, default false: include the HUD and menus), max_width (default 1280, shrinks larger screens keeping the shape; 0 = full size). Also kept as a PNG under Saved/Screenshots/MCP (path returned) with a line in index.jsonl there.","inputSchema":{"type":"object","properties":{"ui":{"type":"boolean"},"max_width":{"type":"integer"}}}})json",
 		&ToolScreenshot});
 
 	FMcpToolRegistrar RegisterView({
 		TEXT("view"),
-		LR"json({"name":"view","description":"Picture of the world from any camera, returned as an image, without moving the player. Camera at x,y,z (meters); aim with look_x,look_y,look_z or yaw/pitch (degrees; yaw 0 = +X east, 90 = +Y south; pitch negative looks down). Without x,y,z it looks from the player's camera. fov (default 90), width/height (default 1280x720), frames (captures before the kept one, default 8, so lighting settles), exposure_bias (if the picture is too dark or bright). Areas far from the player may be unloaded or low detail. Kept as a PNG under Saved/Screenshots/MCP with a line in index.jsonl.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"look_x":{"type":"number"},"look_y":{"type":"number"},"look_z":{"type":"number"},"yaw":{"type":"number"},"pitch":{"type":"number"},"fov":{"type":"number"},"width":{"type":"integer"},"height":{"type":"integer"},"frames":{"type":"integer"},"exposure_bias":{"type":"number"}}}})json",
+		LR"json({"name":"view","description":"Picture of the world from any camera, returned as an image, without moving the player. Camera at x,y,z (meters); aim with look_x,look_y,look_z or yaw/pitch (degrees; yaw 0 = +X east, 90 = +Y south; pitch negative looks down). Without x,y,z it looks from the player's camera. Or give look_x/y/z with distance (meters) to place the camera around the target: yaw/pitch then say where it looks from (default yaw -90 = from the south, pitch -20 = from above). clear_line (default true): if something stands between the target and the camera, the camera moves in front of it. fov (default 90), width/height (default 1280x720), frames (captures before the kept one, default 8, so lighting settles), exposure_bias (if the picture is too dark or bright). Areas far from the player may be unloaded or low detail. Kept as a PNG under Saved/Screenshots/MCP with a line in index.jsonl.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"look_x":{"type":"number"},"look_y":{"type":"number"},"look_z":{"type":"number"},"yaw":{"type":"number"},"pitch":{"type":"number"},"fov":{"type":"number"},"width":{"type":"integer"},"height":{"type":"integer"},"frames":{"type":"integer"},"exposure_bias":{"type":"number"},"distance":{"type":"number"},"clear_line":{"type":"boolean"}}}})json",
 		&ToolView});
 }
