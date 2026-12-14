@@ -315,6 +315,12 @@ namespace
 			Capture->bCaptureEveryFrame = false;
 			Capture->bCaptureOnMovement = false;
 			Capture->bAlwaysPersistRenderingState = true;
+			// The camera's eye adapts within the few frames it captures, as the player's eye has
+			// already adapted to the scene: without this a night scene stays at its first, dark exposure.
+			Capture->PostProcessSettings.bOverride_AutoExposureSpeedUp = true;
+			Capture->PostProcessSettings.AutoExposureSpeedUp = 200.f;
+			Capture->PostProcessSettings.bOverride_AutoExposureSpeedDown = true;
+			Capture->PostProcessSettings.AutoExposureSpeedDown = 200.f;
 			if (bExposure)
 			{
 				Capture->PostProcessSettings.bOverride_AutoExposureBias = true;

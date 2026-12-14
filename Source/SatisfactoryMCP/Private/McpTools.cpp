@@ -855,6 +855,17 @@ namespace
 		return (Exact ? Exact : Partial);
 	}
 
+	// Candidate names as a JSON array of strings.
+	FString NearJson(const TArray<FString>& Near)
+	{
+		FString Out = TEXT("[");
+		for (int32 i = 0; i < Near.Num(); ++i)
+		{
+			Out += FString::Printf(TEXT("%s\"%s\""), i ? TEXT(",") : TEXT(""), *Near[i].Replace(TEXT("\\"), TEXT("\\\\")).Replace(TEXT("\""), TEXT("\\\"")));
+		}
+		return Out + TEXT("]");
+	}
+
 	FMcpToolResult ToolGiveItem(const TSharedPtr<FJsonObject>& Args)
 	{
 		FString ItemQuery;
@@ -883,9 +894,7 @@ namespace
 			TSubclassOf<UFGItemDescriptor> Desc = FindItemDescriptor(ItemQuery, Near);
 			if (!Desc)
 			{
-				FString List;
-				for (const FString& N : Near) { List += N + TEXT("; "); }
-				Result = FString::Printf(TEXT("{\"error\":\"item not found\",\"nearMatches\":[\"%s\"]}"), *List);
+				Result = FString::Printf(TEXT("{\"error\":\"item not found\",\"nearMatches\":%s}"), *NearJson(Near));
 				return;
 			}
 			UFGInventoryComponent* TargetInv = nullptr;
@@ -1125,6 +1134,7 @@ namespace
 		UClass* RecipeBase = UFGRecipe::StaticClass();
 		TSubclassOf<UFGRecipe> Partial = nullptr;
 		TSubclassOf<UFGRecipe> Integrated = nullptr;
+		TSet<FString> AllNames;
 		for (TObjectIterator<UClass> It; It; ++It)
 		{
 			UClass* RClass = *It;
@@ -1140,7 +1150,11 @@ namespace
 				if (!UFGBuildDescriptor::GetHologramClass(TSubclassOf<UFGBuildDescriptor>(PCls))) continue;
 				const FString Disp = LowerUnicode(UFGItemDescriptor::GetItemName(PCls).ToString());
 				const FString CName = LowerUnicode(PCls->GetName());
-				if (Disp == Q || CName == Q || (!QKey.IsEmpty() && (NameKey(Disp) == QKey || NameKey(CName) == QKey)))
+				UClass* BuildableCls = PCls->IsChildOf(UFGBuildingDescriptor::StaticClass())
+					? UFGBuildingDescriptor::GetBuildableClass(TSubclassOf<UFGBuildingDescriptor>(PCls)).Get() : nullptr;
+				const FString BKey = BuildableCls ? NameKey(BuildableCls->GetName()) : FString();
+				AllNames.Add(UFGItemDescriptor::GetItemName(PCls).ToString());
+				if (Disp == Q || CName == Q || (!QKey.IsEmpty() && (NameKey(Disp) == QKey || NameKey(CName) == QKey || BKey == QKey)))
 				{
 					// Built-in parts of other buildings (the HUB's biomass burner) share display names
 					// with the real build-menu buildings; those answer only when nothing else matches.
@@ -1153,7 +1167,7 @@ namespace
 					OutProduct = UFGItemDescriptor::GetItemName(PCls).ToString();
 					return true;
 				}
-				if (Disp.Contains(Q) || CName.Contains(Q) || (!QKey.IsEmpty() && NameKey(Disp).Contains(QKey)))
+				if (Disp.Contains(Q) || CName.Contains(Q) || (!QKey.IsEmpty() && (NameKey(Disp).Contains(QKey) || BKey.Contains(QKey))))
 				{
 					if (Disp.Len() < PartialLen)
 					{
@@ -1177,6 +1191,42 @@ namespace
 			const UFGRecipe* CDO = Partial->GetDefaultObject<UFGRecipe>();
 			OutProduct = (CDO && !CDO->GetProducts().IsEmpty()) ? ItemName(CDO->GetProducts()[0].ItemClass) : FString();
 			return true;
+		}
+		if (Near.Num() == 0)
+		{
+			TArray<FString> Words;
+			FString Word;
+			for (const TCHAR C : Q + TEXT(" "))
+			{
+				if (FChar::IsAlnum(C) || C > 127)
+				{
+					Word.AppendChar(C);
+				}
+				else if (!Word.IsEmpty())
+				{
+					Words.Add(Word);
+					Word.Reset();
+				}
+			}
+			TArray<TPair<int32, FString>> Scored;
+			for (const FString& Name : AllNames)
+			{
+				const FString Lower = LowerUnicode(Name);
+				int32 Score = 0;
+				for (const FString& W : Words)
+				{
+					Score += Lower.Contains(W) ? 1 : 0;
+				}
+				if (Score > 0)
+				{
+					Scored.Add({Score, Name});
+				}
+			}
+			Scored.Sort([](const TPair<int32, FString>& A, const TPair<int32, FString>& B) { return A.Key != B.Key ? A.Key > B.Key : A.Value.Len() < B.Value.Len(); });
+			for (int32 i = 0; i < Scored.Num() && i < 12; ++i)
+			{
+				Near.Add(Scored[i].Value);
+			}
 		}
 		return false;
 	}
@@ -1450,9 +1500,7 @@ namespace
 			TArray<FString> Near;
 			if (!ResolveBuildRecipe(Query, Recipe, ProductName, Near))
 			{
-				FString List;
-				for (const FString& N : Near) { List += N + TEXT("; "); }
-				Result = FString::Printf(TEXT("{\"error\":\"no buildable recipe matched\",\"nearMatches\":[\"%s\"]}"), *List);
+				Result = FString::Printf(TEXT("{\"error\":\"no buildable recipe matched\",\"nearMatches\":%s}"), *NearJson(Near));
 				return;
 			}
 
@@ -1524,7 +1572,7 @@ namespace
 					H->UpdateHologramPlacement(NodeHit);
 					const FVector HL = H->GetActorLocation();
 					Result = FinishHoloBuild(H, World, TEXT("build"), bDry);
-					if (Result.StartsWith(TEXT("{\"built\"")))
+					if (Result.StartsWith(TEXT("{\"built\"")) || Result.StartsWith(TEXT("{\"dryRun\"")))
 					{
 						Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"nodeSnap\":true,\"node\":\"%s\",\"nodeAt\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f}}"),
 							*ProductName, *BestNode->GetClass()->GetName(),
@@ -1622,7 +1670,7 @@ namespace
 			}
 
 			Result = FinishHoloBuild(H, World, TEXT("build"), bDry);
-			if (Result.StartsWith(TEXT("{\"built\"")))
+			if (Result.StartsWith(TEXT("{\"built\"")) || Result.StartsWith(TEXT("{\"dryRun\"")))
 			{
 				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\"}"), *ProductName);
 			}
@@ -1973,9 +2021,7 @@ namespace
 			TArray<FString> Near;
 			if (!ResolveBuildRecipe(BeltQuery, Recipe, ProductName, Near))
 			{
-				FString List;
-				for (const FString& N : Near) { List += N + TEXT("; "); }
-				Result = FString::Printf(TEXT("{\"error\":\"no belt recipe matched\",\"nearMatches\":[\"%s\"]}"), *List);
+				Result = FString::Printf(TEXT("{\"error\":\"no belt recipe matched\",\"nearMatches\":%s}"), *NearJson(Near));
 				return;
 			}
 
