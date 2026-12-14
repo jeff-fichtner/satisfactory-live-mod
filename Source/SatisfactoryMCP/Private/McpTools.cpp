@@ -40,6 +40,17 @@
 #include "Buildables/FGBuildableFactory.h"
 #include "Buildables/FGBuildableManufacturer.h"
 #include "FGFactoryConnectionComponent.h"
+#include "FGPipeConnectionComponent.h"
+#include "FGPipeConnectionComponentHyper.h"
+#include "FGRailroadTrackConnectionComponent.h"
+#include "Buildables/FGBuildableConveyorBase.h"
+#include "Buildables/FGBuildableConveyorBelt.h"
+#include "Buildables/FGBuildableConveyorLift.h"
+#include "FGBuildGunModeDescriptor.h"
+#include "Hologram/FGHologramBuildModeDescriptor.h"
+#include "Buildables/FGBuildablePipeHyper.h"
+#include "Buildables/FGBuildablePipeline.h"
+#include "Buildables/FGBuildableRailroadTrack.h"
 #include "Hologram/FGConveyorAttachmentHologram.h"
 #include "Hologram/FGPipelineAttachmentHologram.h"
 
@@ -1472,6 +1483,8 @@ namespace
 			return {true, TEXT("{\"error\":\"arguments x,y,z (meters) required\"}")};
 		}
 		const bool bHasYaw = Args->TryGetNumberField(TEXT("yaw"), Yaw);
+		FString BuildMode;
+		Args->TryGetStringField(TEXT("build_mode"), BuildMode);
 		double FlatZ = 0;
 		const bool bFlat = Args->TryGetNumberField(TEXT("flat_z"), FlatZ);
 		bool DryRun = false;
@@ -1494,7 +1507,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bHasYaw, bFlat, FlatZ, bDry, DryRun, &Result]()
+		RunOnGameThread([&World, &Query, &BuildMode, X, Y, Z, Yaw, bHasYaw, bFlat, FlatZ, bDry, DryRun, &Result]()
 		{
 			TSubclassOf<UFGRecipe> Recipe = nullptr;
 			FString ProductName;
@@ -1514,6 +1527,84 @@ namespace
 			{
 				Result = FString::Printf(TEXT("{\"error\":\"recipe %s has no hologram or spawn failed\"}"), *Recipe->GetName());
 				return;
+			}
+
+			// build_mode: one of the hologram's own build modes, by name. With none given, a
+			// hologram whose default mode is an on-lift mode is put in its first mode that is not,
+			// as the build gun is when aimed at the floor.
+			TArray<TSubclassOf<UFGBuildGunModeDescriptor>> Modes;
+			H->GetSupportedBuildModes(Modes);
+			auto ModeName = [](UClass* M) { return M ? UFGBuildGunModeDescriptor::GetDisplayName(TSubclassOf<UFGBuildGunModeDescriptor>(M)).ToString() : FString(); };
+			auto IsLiftMode = [&ModeName](UClass* M) { return M && (M->GetName().Contains(TEXT("Lift")) || ModeName(M).Contains(TEXT("Lift"))); };
+			auto UseMode = [H](UClass* M)
+			{
+				if (M && M->IsChildOf(UFGHologramBuildModeDescriptor::StaticClass()))
+				{
+					H->SetBuildModeOverride(TSubclassOf<UFGHologramBuildModeDescriptor>(M));
+					return true;
+				}
+				return false;
+			};
+			FString ModeUsed;
+			if (!BuildMode.IsEmpty())
+			{
+				const FString Key = NameKey(BuildMode);
+				UClass* Pick = nullptr;
+				for (const TSubclassOf<UFGBuildGunModeDescriptor>& M : Modes)
+				{
+					if (M && (NameKey(ModeName(M)) == Key || NameKey(M->GetName()) == Key))
+					{
+						Pick = M;
+						break;
+					}
+				}
+				for (const TSubclassOf<UFGBuildGunModeDescriptor>& M : Modes)
+				{
+					if (!Pick && M && (NameKey(ModeName(M)).Contains(Key) || NameKey(M->GetName()).Contains(Key)))
+					{
+						Pick = M;
+					}
+				}
+				if (!Pick || !UseMode(Pick))
+				{
+					TArray<FString> Names;
+					for (const TSubclassOf<UFGBuildGunModeDescriptor>& M : Modes)
+					{
+						Names.Add(M ? FString::Printf(TEXT("\"%s (%s)\""), *ModeName(M).ReplaceCharWithEscapedChar(), *M->GetName()) : TEXT("null"));
+					}
+					H->Destroy();
+					Result = FString::Printf(TEXT("{\"error\":\"no build mode of %s matches %s\",\"buildModes\":[%s]}"), *ProductName, *BuildMode.ReplaceCharWithEscapedChar(), *FString::Join(Names, TEXT(",")));
+					return;
+				}
+				ModeUsed = ModeName(Pick);
+			}
+			else if (IsLiftMode(H->GetDefaultBuildGunMode()))
+			{
+				for (const TSubclassOf<UFGBuildGunModeDescriptor>& M : Modes)
+				{
+					if (M && !IsLiftMode(M) && UseMode(M))
+					{
+						ModeUsed = ModeName(M);
+						break;
+					}
+				}
+			}
+			FString ModesJson;
+			if (Modes.Num() > 1)
+			{
+				TArray<FString> Names;
+				for (const TSubclassOf<UFGBuildGunModeDescriptor>& M : Modes)
+				{
+					if (M)
+					{
+						Names.Add(FString::Printf(TEXT("\"%s\""), *ModeName(M).ReplaceCharWithEscapedChar()));
+					}
+				}
+				ModesJson = FString::Printf(TEXT(",\"buildModes\":[%s]"), *FString::Join(Names, TEXT(",")));
+				if (!ModeUsed.IsEmpty())
+				{
+					ModesJson += FString::Printf(TEXT(",\"buildMode\":\"%s\""), *ModeUsed.ReplaceCharWithEscapedChar());
+				}
 			}
 
 			// Extractor holograms must snap onto a real resource-node actor: the vanilla
@@ -1605,6 +1696,10 @@ namespace
 								*CoverActor->GetClass()->GetName(), *CoverActor->GetPathName(), *Result);
 						}
 					}
+					if (!ModesJson.IsEmpty() && Result.EndsWith(TEXT("}")))
+					{
+						Result = Result.LeftChop(1) + ModesJson + TEXT("}");
+					}
 					return;
 				}
 			}
@@ -1652,32 +1747,65 @@ namespace
 			// line: reproduce the build gun's snap so vanilla "must be built on ..." rules pass.
 			if (H->IsA(AFGConveyorAttachmentHologram::StaticClass()) || H->IsA(AFGPipelineAttachmentHologram::StaticClass()))
 			{
+				// The line nearest the target: the closest point on a belt's or pipe's spline, or on
+				// a lift's run between its two ends, within 2 m. Without one, the attachment is
+				// placed where it was aimed (on the floor).
 				AFGBuildable* BestLine = nullptr;
-				double BestD = 1e9;
-				for (AActor* A : World->GetCurrentLevel()->Actors)
+				FVector BestPoint = FVector::ZeroVector;
+				double BestD = 200.0 * 200.0;
+				for (TActorIterator<AFGBuildable> It(World); It; ++It)
 				{
-					AFGBuildable* B = Cast<AFGBuildable>(A);
-					if (!B) continue;
-					const FString BName = B->GetClass()->GetName();
-					if (!BName.Contains(TEXT("Belt")) && !BName.Contains(TEXT("Pipeline")) && !BName.Contains(TEXT("Pipe"))) continue;
-					FVector Sum = FVector::ZeroVector; int32 N = 0;
-					TArray<UFGFactoryConnectionComponent*> Comps;
-					B->GetComponents(Comps);
-					for (UFGFactoryConnectionComponent* C : Comps) { if (C) { Sum += C->GetComponentLocation(); ++N; } }
-					if (!N) continue;
-					const double D = FVector::DistSquared(Sum / N, Target);
-					if (D < BestD) { BestD = D; BestLine = B; }
+					AFGBuildable* B = *It;
+					if (!B || !IsValid(B))
+					{
+						continue;
+					}
+					FVector Closest;
+					if (AFGBuildableConveyorBelt* Belt = Cast<AFGBuildableConveyorBelt>(B))
+					{
+						USplineComponent* Sp = Belt->GetSplineComponent();
+						if (!Sp)
+						{
+							continue;
+						}
+						Closest = Sp->FindLocationClosestToWorldLocation(Target, ESplineCoordinateSpace::World);
+					}
+					else if (AFGBuildableConveyorLift* Lift = Cast<AFGBuildableConveyorLift>(B))
+					{
+						UFGFactoryConnectionComponent* C0 = Lift->GetConnection0();
+						UFGFactoryConnectionComponent* C1 = Lift->GetConnection1();
+						if (!C0 || !C1)
+						{
+							continue;
+						}
+						Closest = FMath::ClosestPointOnSegment(Target, C0->GetComponentLocation(), C1->GetComponentLocation());
+					}
+					else if (AFGBuildablePipeline* Pipe = Cast<AFGBuildablePipeline>(B))
+					{
+						USplineComponent* Sp = Pipe->GetSplineComponent();
+						if (!Sp)
+						{
+							continue;
+						}
+						Closest = Sp->FindLocationClosestToWorldLocation(Target, ESplineCoordinateSpace::World);
+					}
+					else
+					{
+						continue;
+					}
+					const double D = FVector::DistSquared(Closest, Target);
+					if (D < BestD)
+					{
+						BestD = D;
+						BestLine = B;
+						BestPoint = Closest;
+					}
 				}
-				if (BestLine && BestD < 3600.0) // within 36 m of a line
+				if (BestLine)
 				{
-					// Hit straight at the middle of the line, carrying one of its real
-					// primitive components: IsValidHitResult only accepts conveyor hits.
-					FVector LineMid = FVector::ZeroVector; int32 N = 0;
-					TArray<UFGFactoryConnectionComponent*> CompsL;
-					BestLine->GetComponents(CompsL);
-					for (UFGFactoryConnectionComponent* C : CompsL) { if (C) { LineMid += C->GetComponentLocation(); ++N; } }
-					LineMid /= N;
-					FHitResult SnapHit = MakePointHit(LineMid, BestLine, -FVector::UpVector);
+					// Hit the line at that point, carrying one of its real primitive components:
+					// IsValidHitResult only accepts conveyor hits.
+					FHitResult SnapHit = MakePointHit(BestPoint, BestLine, -FVector::UpVector);
 					for (UActorComponent* Cc : BestLine->GetComponents())
 					{
 						if (UPrimitiveComponent* P = Cast<UPrimitiveComponent>(Cc)) { SnapHit.Component = P; break; }
@@ -1686,6 +1814,8 @@ namespace
 					H->TryUpgrade(SnapHit);          // upgrade path: replace line segment with attachment
 					H->TrySnapToActor(SnapHit);      // plain snap onto the line
 					H->UpdateHologramPlacement(SnapHit);
+					ModesJson += FString::Printf(TEXT(",\"snappedTo\":\"%s\",\"snapAt\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f}"),
+						*BestLine->GetClass()->GetName(), BestPoint.X / 100.0, BestPoint.Y / 100.0, BestPoint.Z / 100.0);
 				}
 			}
 
@@ -1693,6 +1823,10 @@ namespace
 			if (Result.StartsWith(TEXT("{\"built\"")) || Result.StartsWith(TEXT("{\"dryRun\"")))
 			{
 				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\"}"), *ProductName);
+			}
+			if (!ModesJson.IsEmpty() && Result.EndsWith(TEXT("}")))
+			{
+				Result = Result.LeftChop(1) + ModesJson + TEXT("}");
 			}
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -1978,6 +2112,117 @@ namespace
 		return FString::Printf(TEXT("{\"lengthM\":%.2f,\"points\":[%s],\"poles\":[%s]}"), LengthM, *FString::Join(Points, TEXT(",")), *FString::Join(Poles, TEXT(",")));
 	}
 
+	enum class EMcpLineKind : uint8 { Conveyor, Pipe, Hyper, Rail, Other };
+
+	// What kind of line a recipe builds, from the buildable class it produces.
+	EMcpLineKind LineKindOf(TSubclassOf<UFGRecipe> Recipe)
+	{
+		for (const FItemAmount& P : UFGRecipe::GetProducts(Recipe))
+		{
+			UClass* PCls = P.ItemClass;
+			if (!PCls || !PCls->IsChildOf(UFGBuildingDescriptor::StaticClass()))
+			{
+				continue;
+			}
+			UClass* B = UFGBuildingDescriptor::GetBuildableClass(TSubclassOf<UFGBuildingDescriptor>(PCls)).Get();
+			if (!B)
+			{
+				continue;
+			}
+			if (B->IsChildOf(AFGBuildableConveyorBase::StaticClass()))
+			{
+				return EMcpLineKind::Conveyor;
+			}
+			if (B->IsChildOf(AFGBuildablePipeHyper::StaticClass()))
+			{
+				return EMcpLineKind::Hyper;
+			}
+			if (B->IsChildOf(AFGBuildablePipeline::StaticClass()))
+			{
+				return EMcpLineKind::Pipe;
+			}
+			if (B->IsChildOf(AFGBuildableRailroadTrack::StaticClass()))
+			{
+				return EMcpLineKind::Rail;
+			}
+		}
+		return EMcpLineKind::Other;
+	}
+
+	const TCHAR* LineKindName(EMcpLineKind Kind)
+	{
+		switch (Kind)
+		{
+		case EMcpLineKind::Conveyor: return TEXT("conveyor");
+		case EMcpLineKind::Pipe: return TEXT("pipe");
+		case EMcpLineKind::Hyper: return TEXT("hypertube");
+		case EMcpLineKind::Rail: return TEXT("railway");
+		default: return TEXT("other");
+		}
+	}
+
+	bool LineConnIsConnected(const UFGConnectionComponent* C)
+	{
+		if (const UFGFactoryConnectionComponent* F = Cast<UFGFactoryConnectionComponent>(C))
+		{
+			return F->IsConnected();
+		}
+		if (const UFGPipeConnectionComponentBase* P = Cast<UFGPipeConnectionComponentBase>(C))
+		{
+			return P->IsConnected();
+		}
+		if (const UFGRailroadTrackConnectionComponent* R = Cast<UFGRailroadTrackConnectionComponent>(C))
+		{
+			return R->IsConnected();
+		}
+		return false;
+	}
+
+	// The nearest free connector of a pipe, hypertube or railway within RadiusUU of P, skipping Exclude.
+	UFGConnectionComponent* FindLineConnectorNear(UWorld* World, const FVector& P, double RadiusUU, EMcpLineKind Kind, const UFGConnectionComponent* Exclude, FString& OutInfo)
+	{
+		UClass* Want = Kind == EMcpLineKind::Pipe ? UFGPipeConnectionComponent::StaticClass()
+			: Kind == EMcpLineKind::Hyper ? UFGPipeConnectionComponentHyper::StaticClass()
+			: Kind == EMcpLineKind::Rail ? UFGRailroadTrackConnectionComponent::StaticClass()
+			: nullptr;
+		if (!Want)
+		{
+			return nullptr;
+		}
+		UFGConnectionComponent* Best = nullptr;
+		double BestDist = RadiusUU;
+		for (TActorIterator<AFGBuildable> It(World); It; ++It)
+		{
+			AFGBuildable* B = *It;
+			if (!B || !IsValid(B))
+			{
+				continue;
+			}
+			TArray<UFGConnectionComponent*> Comps;
+			B->GetComponents<UFGConnectionComponent>(Comps);
+			for (UFGConnectionComponent* C : Comps)
+			{
+				if (!C || C == Exclude || !C->IsA(Want) || LineConnIsConnected(C))
+				{
+					continue;
+				}
+				const double D = FVector::Dist(C->GetComponentLocation(), P);
+				if (D <= BestDist)
+				{
+					Best = C;
+					BestDist = D;
+				}
+			}
+		}
+		if (Best)
+		{
+			AActor* Owner = Best->GetOwner();
+			OutInfo = FString::Printf(TEXT("{\"class\":\"%s\",\"distance_m\":%.1f,\"connectedBefore\":false}"),
+				Owner ? *Owner->GetClass()->GetName() : TEXT("?"), BestDist / 100.0);
+		}
+		return Best;
+	}
+
 	FMcpToolResult ToolBuildBelt(const TSharedPtr<FJsonObject>& Args)
 	{
 		double FX = 0, FY = 0, FZ = 0, TX = 0, TY = 0, TZ = 0;
@@ -2025,40 +2270,69 @@ namespace
 		{
 			const FVector A(FX * 100.0, FY * 100.0, FZ * 100.0);
 			const FVector B(TX * 100.0, TY * 100.0, TZ * 100.0);
-			FString AInfo, BInfo;
-			UFGFactoryConnectionComponent* OutConn = FindConnectorNear(World, A, Radius * 100.0, true, AInfo);
-			UFGFactoryConnectionComponent* InConn = FindConnectorNear(World, B, Radius * 100.0, false, BInfo);
-			const bool bFreeEnd = (OutConn != nullptr) && (InConn == nullptr);
-			if (!OutConn || (!InConn && !bFreeEnd))
-			{
-				Result = FString::Printf(TEXT("{\"error\":\"connector not found\",\"fromOutput\":%s,\"toInput\":%s}"),
-					OutConn ? *AInfo : TEXT("null"), InConn ? *BInfo : TEXT("null"));
-				return;
-			}
-
 			TSubclassOf<UFGRecipe> Recipe = nullptr;
 			FString ProductName;
 			TArray<FString> Near;
 			if (!ResolveBuildRecipe(BeltQuery, Recipe, ProductName, Near))
 			{
-				Result = FString::Printf(TEXT("{\"error\":\"no belt recipe matched\",\"nearMatches\":%s}"), *NearJson(Near));
+				Result = FString::Printf(TEXT("{\"error\":\"no line recipe matched\",\"nearMatches\":%s}"), *NearJson(Near));
 				return;
+			}
+			const EMcpLineKind Kind = LineKindOf(Recipe);
+			if (Kind == EMcpLineKind::Other)
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"%s is not a line (belt, lift, pipe, hypertube or railway track): use build\"}"), *ProductName);
+				return;
+			}
+
+			// Each end snaps to a connector within radius_m when there is one (a belt starts at an
+			// output and ends at an input; pipes, hypertubes and tracks take any free end), and
+			// otherwise starts on the surface below the point or ends free at the point.
+			FString AInfo, BInfo;
+			UFGConnectionComponent* OutConn = nullptr;
+			UFGConnectionComponent* InConn = nullptr;
+			if (Kind == EMcpLineKind::Conveyor)
+			{
+				OutConn = FindConnectorNear(World, A, Radius * 100.0, true, AInfo);
+				InConn = FindConnectorNear(World, B, Radius * 100.0, false, BInfo);
+			}
+			else
+			{
+				OutConn = FindLineConnectorNear(World, A, Radius * 100.0, Kind, nullptr, AInfo);
+				InConn = FindLineConnectorNear(World, B, Radius * 100.0, Kind, OutConn, BInfo);
 			}
 
 			APlayerController* PC = World->GetFirstPlayerController();
 			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
 
-			const FVector P0 = OutConn->GetComponentLocation();
+			FHitResult HitFrom;
+			FVector P0 = A;
+			if (OutConn)
+			{
+				P0 = OutConn->GetComponentLocation();
+				HitFrom = MakePointHit(P0, OutConn->GetOwner(), OutConn->GetForwardVector());
+			}
+			else
+			{
+				FCollisionQueryParams StartQuery(SCENE_QUERY_STAT(McpLineStart), true, Char);
+				if (World->LineTraceSingleByChannel(HitFrom, A + FVector(0, 0, 100.0), A - FVector(0, 0, 10000.0), ECC_Visibility, StartQuery))
+				{
+					P0 = HitFrom.Location;
+				}
+				else
+				{
+					HitFrom = MakePointHit(A, nullptr, FVector(0.f, 0.f, 1.f));
+				}
+			}
 			AFGHologram* H = AFGHologram::SpawnHologramFromRecipe(Recipe, Char ? (AActor*)Char : (AActor*)World->GetWorldSettings(), P0, Char);
 			if (!H)
 			{
-				Result = FString::Printf(TEXT("{\"error\":\"belt hologram spawn failed for recipe %s\"}"), *Recipe->GetName());
+				Result = FString::Printf(TEXT("{\"error\":\"line hologram spawn failed for recipe %s\"}"), *Recipe->GetName());
 				return;
 			}
 
-			const FHitResult HitFrom = MakePointHit(P0, OutConn->GetOuterBuildable(), OutConn->GetForwardVector());
 			const FHitResult HitTo = InConn
-				? MakePointHit(InConn->GetComponentLocation(), InConn->GetOuterBuildable(), InConn->GetForwardVector())
+				? MakePointHit(InConn->GetComponentLocation(), InConn->GetOwner(), InConn->GetForwardVector())
 				: MakePointHit(B, nullptr, FVector(0.f, 0.f, 1.f));
 
 			// Native build modes: read mBuildModeStraight / mBuildModeCurve off the
@@ -2154,7 +2428,7 @@ namespace
 				{
 					const FString Dq = HoloDisqualifierText(H);
 					H->Destroy();
-					Result = FString::Printf(TEXT("{\"error\":\"belt placement did not complete\",\"reasons\":\"%s\"}"), *Dq);
+					Result = FString::Printf(TEXT("{\"error\":\"line placement did not complete\",\"kind\":\"%s\",\"reasons\":\"%s\"}"), LineKindName(Kind), *Dq);
 					return;
 				}
 			}
@@ -2167,9 +2441,9 @@ namespace
 			}
 			if (Result.StartsWith(TEXT("{\"built\"")))
 			{
-				const bool bFromNow = IsValid(OutConn) && OutConn->IsConnected();
-				const FString ToNow = IsValid(InConn) ? (InConn->IsConnected() ? TEXT("true") : TEXT("false")) : TEXT("null");
-				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"from\":%s,\"to\":%s,\"connectedAfter\":{\"from\":%s,\"to\":%s}%s}"), *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, bFromNow ? TEXT("true") : TEXT("false"), *ToNow, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
+				const FString FromNow = IsValid(OutConn) ? (LineConnIsConnected(OutConn) ? TEXT("true") : TEXT("false")) : TEXT("null");
+				const FString ToNow = IsValid(InConn) ? (LineConnIsConnected(InConn) ? TEXT("true") : TEXT("false")) : TEXT("null");
+				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"kind\":\"%s\",\"from\":%s,\"to\":%s,\"connectedAfter\":{\"from\":%s,\"to\":%s}%s}"), *ProductName, LineKindName(Kind), AInfo.IsEmpty() ? TEXT("null") : *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, *FromNow, *ToNow, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
 			}
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -3461,8 +3735,8 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"save_game","description":"Save the running game as a new save in the current session, named like the player's own saves (<session>_DDMMYY-HHMMSS). It becomes the newest save (the main menu's Continue loads it); earlier saves are untouched. Waits until the save is written. No args.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
-	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing). Miners and other extractors snap to the nearest resource node within 120 m of x,y (a free one first) and yaw turns them on it; a node under a destructible rock is refused with coveredBy.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
-	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate points the belt passes through at that height; a pole stands on the ground below each), max_steps (default 10), dry_run (bool). Every reply includes path: the spline points, length and poles as planned, so a dry run shows where the belt would run.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
+	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing). Miners and other extractors snap to the nearest resource node within 120 m of x,y (a free one first) and yaw turns them on it; a node under a destructible rock is refused with coveredBy. build_mode (optional): one of the hologram's own build modes by name (replies list buildModes when there are several); with none given, a hologram that would start on a lift starts on the floor. Splitters, mergers and pipe attachments snap onto the belt, lift or pipe nearest x,y,z within 2 m (reply: snappedTo, snapAt), and otherwise stand where aimed.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"},"build_mode":{"type":"string"}},"required":["query","x","y","z"]}},
+	{"name":"build_belt","description":"Lay a line like a player: a conveyor belt or lift, pipe, hypertube or railway track, chosen by query. The hologram snaps to a connector near from_* and near to_* (a belt starts at an OUTPUT and ends at an INPUT; pipes, hypertubes and tracks take any free end). With no connector near from_*, the line starts on the surface below that point; with none near to_*, it ends free at that point. The game routes the spline (bends, inclines, supports) and connects the ends itself. The reply gives kind, from and to (null where the end was free) and connectedAfter. Same as build_line. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate points the belt passes through at that height; a pole stands on the ground below each), max_steps (default 10), dry_run (bool). Every reply includes path: the spline points, length and poles as planned, so a dry run shows where the belt would run.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
 	static const TCHAR* ToolsJsonB = LR"json(
@@ -3634,4 +3908,12 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	Unknown.bIsError = true;
 	Unknown.Text = FString::Printf(TEXT("{\"error\":\"unknown tool: %s\"}"), *ToolName);
 	return Unknown;
+}
+
+namespace
+{
+	FMcpToolRegistrar RegisterBuildLine({
+		TEXT("build_line"),
+		LR"json({"name":"build_line","description":"Lay a line like a player: a conveyor belt or lift, pipe, hypertube or railway track, chosen by query (required; e.g. 'Conveyor Belt Mk3', 'Conveyor Lift Mk2', 'Pipeline Mk2', 'Hypertube', 'Railway'). The hologram snaps to a connector near from_* and near to_* within radius_m (a belt starts at an OUTPUT and ends at an INPUT; pipes, hypertubes and tracks take any free end). With no connector near from_*, the line starts on the surface below that point; with none near to_*, it ends free at that point. The game routes the spline (bends, inclines, supports) and connects the ends itself. mode: straight or curve where the line has those build modes. via: points the line passes through. dry_run: validate without building. Returns kind, from and to (null where an end was free), connectedAfter, and path (spline points, length, supports).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["query","from_x","from_y","from_z","to_x","to_y","to_z"]}})json",
+		&ToolBuildBelt});
 }
