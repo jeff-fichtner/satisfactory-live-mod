@@ -28,6 +28,7 @@
 #include "ItemAmount.h"
 #include "Resources/FGItemDescriptor.h"
 #include "Resources/FGBuildDescriptor.h"
+#include "Resources/FGBuildingDescriptor.h"
 #include "Resources/FGResourceDescriptor.h"
 #include "Resources/FGResourceNode.h"
 #include "FGBuildableSubsystem.h" // FNetConstructionID lives here
@@ -45,6 +46,8 @@
 #include "Hologram/FGHologram.h"
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGSplineHologram.h"
+#include "Hologram/FGPoleHologram.h"
+#include "Components/SplineComponent.h"
 #include "Hologram/FGWireHologram.h"
 #include "Hologram/FGResourceExtractorHologram.h"
 #include "FGConstructDisqualifier.h"
@@ -295,6 +298,8 @@ namespace
 		int32 Limit = 50;
 		Args->TryGetNumberField(TEXT("limit"), Limit);
 		Limit = FMath::Clamp(Limit, 1, 500);
+		bool bLightweight = true;
+		Args->TryGetBoolField(TEXT("include_lightweight"), bLightweight);
 
 		UWorld* World = GetGameWorld();
 		if (!World)
@@ -302,7 +307,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &NameFilter, bNear, NX, NY, NZ, Radius, Limit, &Result]()
+		RunOnGameThread([&World, &NameFilter, bNear, NX, NY, NZ, Radius, Limit, bLightweight, &Result]()
 		{
 			const FVector Center(NX * 100.0, NY * 100.0, NZ * 100.0);
 			TArray<TSharedPtr<FJsonValue>> Items;
@@ -310,6 +315,9 @@ namespace
 			for (TActorIterator<AFGBuildable> It(World); It; ++It)
 			{
 				if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
+				// Stand-ins the game spawns for lightweight pieces (parked far below the map
+				// when unused); the pieces themselves are listed from the subsystem below.
+				if ((*It)->GetIsLightweightTemporary()) continue;
 				const FString Cls = (*It)->GetClass()->GetName();
 				if (!NameFilter.IsEmpty() && !Cls.Contains(NameFilter, ESearchCase::IgnoreCase))
 				{
@@ -328,7 +336,45 @@ namespace
 					J->SetNumberField(TEXT("x"), Loc.X / 100.0);
 					J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
 					J->SetNumberField(TEXT("z"), Loc.Z / 100.0);
+					J->SetNumberField(TEXT("yaw"), (*It)->GetActorRotation().Yaw);
 					Items.Add(MakeShared<FJsonValueObject>(J));
+				}
+			}
+			AFGLightweightBuildableSubsystem* LW = bLightweight ? AFGLightweightBuildableSubsystem::Get(World) : nullptr;
+			if (LW)
+			{
+				for (const auto& Kv : LW->GetAllLightweightBuildableInstances())
+				{
+					const FString Cls = Kv.Key ? Kv.Key->GetName() : FString();
+					if (Cls.IsEmpty() || (!NameFilter.IsEmpty() && !Cls.Contains(NameFilter, ESearchCase::IgnoreCase)))
+					{
+						continue;
+					}
+					for (int32 i = 0; i < Kv.Value.Num(); ++i)
+					{
+						const FRuntimeBuildableInstanceData& D = Kv.Value[i];
+						if (!D.BuiltWithRecipe)
+						{
+							continue;
+						}
+						const FVector Loc = D.Transform.GetTranslation();
+						if (bNear && FVector::Dist(Loc, Center) > Radius * 100.0)
+						{
+							continue;
+						}
+						++Matches;
+						if (Items.Num() < Limit)
+						{
+							TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+							J->SetStringField(TEXT("class"), Cls);
+							J->SetNumberField(TEXT("x"), Loc.X / 100.0);
+							J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
+							J->SetNumberField(TEXT("z"), Loc.Z / 100.0);
+							J->SetNumberField(TEXT("yaw"), D.Transform.Rotator().Yaw);
+							J->SetBoolField(TEXT("lightweight"), true);
+							Items.Add(MakeShared<FJsonValueObject>(J));
+						}
+					}
 				}
 			}
 			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -422,6 +468,20 @@ namespace
 				J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
 				J->SetNumberField(TEXT("z"), Loc.Z / 100.0);
 				J->SetArrayField(TEXT("items"), StacksToJson(Stacks));
+				TMap<TSubclassOf<UFGItemDescriptor>, int32> Sums;
+				for (const FInventoryStack& S : Stacks)
+				{
+					if (S.HasItems())
+					{
+						Sums.FindOrAdd(S.Item.GetItemClass()) += S.NumItems;
+					}
+				}
+				TArray<FInventoryStack> TotalStacks;
+				for (const TPair<TSubclassOf<UFGItemDescriptor>, int32>& Pair : Sums)
+				{
+					TotalStacks.Add(FInventoryStack(Pair.Value, Pair.Key));
+				}
+				J->SetArrayField(TEXT("totals"), StacksToJson(TotalStacks));
 				Items.Add(MakeShared<FJsonValueObject>(J));
 			}
 			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -1030,9 +1090,26 @@ namespace
 
 	// Resolve a user query ("smelter", "Conveyor Belt Mk1", "Build_SmelterMk1"...) to a
 	// recipe whose product is a build descriptor with a hologram class.
+	// A name reduced to its lowercase letters and digits: "Conveyor Belt Mk.1" and
+	// "conveyor belt mk1" compare equal.
+	FString NameKey(const FString& Name)
+	{
+		FString Key;
+		for (const TCHAR C : LowerUnicode(Name))
+		{
+			if (FChar::IsAlnum(C) || C > 127)
+			{
+				Key.AppendChar(C);
+			}
+		}
+		return Key;
+	}
+
 	bool ResolveBuildRecipe(const FString& Query, TSubclassOf<UFGRecipe>& OutRecipe, FString& OutProduct, TArray<FString>& Near)
 	{
 		const FString Q = LowerUnicode(Query);
+		const FString QKey = NameKey(Query);
+		int32 PartialLen = TNumericLimits<int32>::Max();
 		UClass* RecipeBase = UFGRecipe::StaticClass();
 		TSubclassOf<UFGRecipe> Partial = nullptr;
 		TSubclassOf<UFGRecipe> Integrated = nullptr;
@@ -1051,7 +1128,7 @@ namespace
 				if (!UFGBuildDescriptor::GetHologramClass(TSubclassOf<UFGBuildDescriptor>(PCls))) continue;
 				const FString Disp = LowerUnicode(UFGItemDescriptor::GetItemName(PCls).ToString());
 				const FString CName = LowerUnicode(PCls->GetName());
-				if (Disp == Q || CName == Q)
+				if (Disp == Q || CName == Q || (!QKey.IsEmpty() && (NameKey(Disp) == QKey || NameKey(CName) == QKey)))
 				{
 					// Built-in parts of other buildings (the HUB's biomass burner) share display names
 					// with the real build-menu buildings; those answer only when nothing else matches.
@@ -1064,10 +1141,14 @@ namespace
 					OutProduct = UFGItemDescriptor::GetItemName(PCls).ToString();
 					return true;
 				}
-				if (Disp.Contains(Q) || CName.Contains(Q))
+				if (Disp.Contains(Q) || CName.Contains(Q) || (!QKey.IsEmpty() && NameKey(Disp).Contains(QKey)))
 				{
-					if (!Partial) Partial = RClass;
-					if (Near.Num() < 8) Near.Add(UFGItemDescriptor::GetItemName(PCls).ToString());
+					if (Disp.Len() < PartialLen)
+					{
+						Partial = RClass;
+						PartialLen = Disp.Len();
+					}
+					if (Near.Num() < 12) Near.Add(UFGItemDescriptor::GetItemName(PCls).ToString());
 				}
 			}
 		}
@@ -1331,7 +1412,8 @@ namespace
 		double FlatZ = 0;
 		const bool bFlat = Args->TryGetNumberField(TEXT("flat_z"), FlatZ);
 		bool DryRun = false;
-		const bool bDry = Args->TryGetBoolField(TEXT("dry_run"), DryRun);
+		Args->TryGetBoolField(TEXT("dry_run"), DryRun);
+		const bool bDry = DryRun;
 		// grid: snap x,y to world-grid cell centers (cell size g, centers at k*g + g/2,
 		// which is exactly how the game's 8m foundation grid sits around world origin).
 		double Grid = 0;
@@ -1378,14 +1460,22 @@ namespace
 			if (H->IsA(AFGResourceExtractorHologram::StaticClass()))
 			{
 				AFGResourceNodeBase* BestNode = nullptr;
-				double BestD = 1e9;
+				double BestD = 1e18;
+				bool bBestFree = false;
 				for (TObjectIterator<AFGResourceNodeBase> It; It; ++It)
 				{
 					AFGResourceNodeBase* N = *It;
 					if (!N || !IsValid(N) || N->IsValidLowLevelFast(true) == false) continue;
-					if (!N || !IsValid(N)) continue;
-					const double D = FVector::DistSquared(N->GetActorLocation(), Target);
-					if (D < BestD) { BestD = D; BestNode = N; }
+					if (N->GetWorld() != World) continue;
+					const double D = FVector::DistSquared2D(N->GetActorLocation(), Target);
+					if (D >= 12000.0 * 12000.0) continue;
+					const bool bFree = !N->IsOccupied();
+					if ((bFree && !bBestFree) || (bFree == bBestFree && D < BestD))
+					{
+						BestD = D;
+						BestNode = N;
+						bBestFree = bFree;
+					}
 				}
 				if (BestNode && BestD < 12000.0 * 12000.0) // within 120 m
 				{
@@ -1424,12 +1514,14 @@ namespace
 					Result = FinishHoloBuild(H, World, TEXT("build"), bDry);
 					if (Result.StartsWith(TEXT("{\"built\"")))
 					{
-						Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"nodeSnap\":true}"), *ProductName);
+						Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"nodeSnap\":true,\"node\":\"%s\",\"nodeAt\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f}}"),
+							*ProductName, *BestNode->GetClass()->GetName(),
+							BestNode->GetActorLocation().X / 100.0, BestNode->GetActorLocation().Y / 100.0, BestNode->GetActorLocation().Z / 100.0);
 					}
 					else if (Result.StartsWith(TEXT("{\"error\"")))
 					{
-						Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"nodeSnap\":false,\"snapRet\":%s,\"realHit\":%s,\"node\":\"%s\",\"nodeAt\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"holoAt\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f}}"),
-							bSnap ? TEXT("true") : TEXT("false"), bRealNodeHit ? TEXT("true") : TEXT("false"), *BestNode->GetClass()->GetName(),
+						Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"nodeSnap\":false,\"nodeWasOccupied\":%s,\"snapRet\":%s,\"realHit\":%s,\"node\":\"%s\",\"nodeAt\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"holoAt\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f}}"),
+							bBestFree ? TEXT("false") : TEXT("true"), bSnap ? TEXT("true") : TEXT("false"), bRealNodeHit ? TEXT("true") : TEXT("false"), *BestNode->GetClass()->GetName(),
 							BestNode->GetActorLocation().X / 100.0, BestNode->GetActorLocation().Y / 100.0, BestNode->GetActorLocation().Z / 100.0,
 							HL.X / 100.0, HL.Y / 100.0, HL.Z / 100.0);
 					}
@@ -1551,12 +1643,47 @@ namespace
 		if (Best)
 		{
 			AFGBuildable* Owner = Best->GetOuterBuildable();
-			OutInfo = FString::Printf(TEXT("{\"class\":\"%s\",\"distance_m\":%.1f,\"connected\":%s}"),
+			OutInfo = FString::Printf(TEXT("{\"class\":\"%s\",\"distance_m\":%.1f,\"connectedBefore\":%s}"),
 				Owner ? *Owner->GetClass()->GetName() : TEXT("?"),
 				BestDist / 100.0,
 				Best->IsConnected() ? TEXT("true") : TEXT("false"));
 		}
 		return Best;
+	}
+
+	// Puts a refund into the player's inventory, and what does not fit into a dismantle crate
+	// at CrateAt, as the build gun does. Ignore lists actors the crate may overlap.
+	void GiveRefund(UWorld* World, const TArray<FInventoryStack>& Refund, const FVector& CrateAt, const TArray<AActor*>& Ignore, int32& OutToPlayer, int32& OutToCrate)
+	{
+		OutToPlayer = 0;
+		OutToCrate = 0;
+		APlayerController* PC = World->GetFirstPlayerController();
+		AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+		UFGInventoryComponent* PlayerInv = Char ? Char->GetInventory() : nullptr;
+		TArray<FInventoryStack> Leftover;
+		for (const FInventoryStack& S : Refund)
+		{
+			if (!S.HasItems())
+			{
+				continue;
+			}
+			const int32 Added = PlayerInv ? PlayerInv->AddStack(S, true) : 0;
+			OutToPlayer += Added;
+			if (Added < S.NumItems)
+			{
+				Leftover.Add(FInventoryStack(S.NumItems - Added, S.Item.GetItemClass()));
+			}
+		}
+		if (Leftover.Num() > 0)
+		{
+			FSpawnInventoryCrateParameters CrateParams;
+			CrateParams.ActorsToIgnore.Append(Ignore);
+			AFGItemPickup_Spawnable::SpawnInventoryCrate(World, Leftover, CrateAt, CrateParams);
+			for (const FInventoryStack& S : Leftover)
+			{
+				OutToCrate += S.NumItems;
+			}
+		}
 	}
 
 	FMcpToolResult ToolDismantle(const TSharedPtr<FJsonObject>& Args)
@@ -1645,38 +1772,9 @@ namespace
 				Refund.Append(Part);
 			}
 
-			APlayerController* PC = World->GetFirstPlayerController();
-			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
-			UFGInventoryComponent* PlayerInv = Char ? Char->GetInventory() : nullptr;
-			TArray<FInventoryStack> Leftover;
 			int32 ToPlayer = 0;
-			for (const FInventoryStack& S : Refund)
-			{
-				if (!S.HasItems())
-				{
-					continue;
-				}
-				const int32 Added = PlayerInv ? PlayerInv->AddStack(S, true) : 0;
-				ToPlayer += Added;
-				if (Added < S.NumItems)
-				{
-					Leftover.Add(FInventoryStack(S.NumItems - Added, S.Item.GetItemClass()));
-				}
-			}
 			int32 ToCrate = 0;
-			if (Leftover.Num() > 0)
-			{
-				FSpawnInventoryCrateParameters CrateParams;
-				for (AActor* A : ToDismantle)
-				{
-					CrateParams.ActorsToIgnore.Add(A);
-				}
-				AFGItemPickup_Spawnable::SpawnInventoryCrate(World, Leftover, Target->GetActorLocation(), CrateParams);
-				for (const FInventoryStack& S : Leftover)
-				{
-					ToCrate += S.NumItems;
-				}
-			}
+			GiveRefund(World, Refund, Target->GetActorLocation(), ToDismantle, ToPlayer, ToCrate);
 
 			for (AActor* A : ToDismantle)
 			{
@@ -1754,6 +1852,52 @@ namespace
 			Items->Num(), N, Built, Failed, *Results)};
 	}
 
+	// Where a belt hologram's spline runs, in world metres, and the poles it would place: read
+	// before the hologram is built or thrown away, so a dry run shows the real planned path.
+	FString BeltPathJson(AFGHologram* H)
+	{
+		TArray<FString> Points;
+		double LengthM = 0;
+		for (UClass* C = H->GetClass(); C; C = C->GetSuperClass())
+		{
+			FObjectProperty* SplineProp = FindFProperty<FObjectProperty>(C, TEXT("mSplineComponent"));
+			if (!SplineProp)
+			{
+				continue;
+			}
+			if (const USplineComponent* Spline = Cast<USplineComponent>(SplineProp->GetObjectPropertyValue_InContainer(H)))
+			{
+				for (int32 i = 0; i < Spline->GetNumberOfSplinePoints(); ++i)
+				{
+					const FVector P = Spline->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World);
+					Points.Add(FString::Printf(TEXT("{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f}"), P.X / 100.0, P.Y / 100.0, P.Z / 100.0));
+				}
+				LengthM = Spline->GetSplineLength() / 100.0;
+			}
+			break;
+		}
+		TArray<FString> Poles;
+		for (UClass* C = H->GetClass(); C; C = C->GetSuperClass())
+		{
+			FObjectProperty* PoleProp = FindFProperty<FObjectProperty>(C, TEXT("mChildPoleHologram"));
+			if (!PoleProp)
+			{
+				continue;
+			}
+			for (int32 i = 0; i < PoleProp->ArrayDim; ++i)
+			{
+				const AFGPoleHologram* Pole = Cast<AFGPoleHologram>(PoleProp->GetObjectPropertyValue(PoleProp->ContainerPtrToValuePtr<void>(H, i)));
+				if (Pole && !Pole->IsHidden())
+				{
+					const FVector L = Pole->GetActorLocation();
+					Poles.Add(FString::Printf(TEXT("{\"end\":%d,\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"height\":%.2f}"), i, L.X / 100.0, L.Y / 100.0, L.Z / 100.0, Pole->GetPoleHeight() / 100.0));
+				}
+			}
+			break;
+		}
+		return FString::Printf(TEXT("{\"lengthM\":%.2f,\"points\":[%s],\"poles\":[%s]}"), LengthM, *FString::Join(Points, TEXT(",")), *FString::Join(Poles, TEXT(",")));
+	}
+
 	FMcpToolResult ToolBuildBelt(const TSharedPtr<FJsonObject>& Args)
 	{
 		double FX = 0, FY = 0, FZ = 0, TX = 0, TY = 0, TZ = 0;
@@ -1774,7 +1918,8 @@ namespace
 		Args->TryGetNumberField(TEXT("max_steps"), MaxSteps);
 		MaxSteps = FMath::Clamp(MaxSteps, 1, 40);
 		bool DryRun = false;
-		const bool bDry = Args->TryGetBoolField(TEXT("dry_run"), DryRun);
+		Args->TryGetBoolField(TEXT("dry_run"), DryRun);
+		const bool bDry = DryRun;
 		TArray<FVector> ViaPts;
 		if (const TArray<TSharedPtr<FJsonValue>>* ViaArr = nullptr; Args->TryGetArrayField(TEXT("via"), ViaArr))
 		{
@@ -1871,6 +2016,17 @@ namespace
 			H->UpdateHologramPlacement(HitFrom);
 			for (const FVector& VP : ViaPts)
 			{
+				// As a player does: aim at the ground below the point and click to stand a pole
+				// there, then aim at the height wanted and click again to set the pole's height.
+				FVector Ground = VP;
+				FHitResult GroundHit;
+				FCollisionQueryParams GroundQuery(SCENE_QUERY_STAT(McpBeltVia), true, H);
+				if (World->LineTraceSingleByChannel(GroundHit, VP + FVector(0, 0, 100.0), VP - FVector(0, 0, 10000.0), ECC_WorldStatic, GroundQuery))
+				{
+					Ground = GroundHit.Location;
+				}
+				H->UpdateHologramPlacement(MakePointHit(Ground, GroundHit.GetActor(), FVector(0.f, 0.f, 1.f)));
+				H->DoMultiStepPlacement(true);
 				H->UpdateHologramPlacement(MakePointHit(VP, nullptr, FVector(0.f, 0.f, 1.f)));
 				H->DoMultiStepPlacement(true);
 			}
@@ -1925,10 +2081,17 @@ namespace
 				}
 			}
 
+			const FString PathJson = BeltPathJson(H);
 			Result = FinishHoloBuild(H, World, TEXT("build_belt"), bDry);
+			if (Result.EndsWith(TEXT("}")))
+			{
+				Result = Result.LeftChop(1) + TEXT(",\"path\":") + PathJson + TEXT("}");
+			}
 			if (Result.StartsWith(TEXT("{\"built\"")))
 			{
-				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"from\":%s,\"to\":%s%s}"), *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
+				const bool bFromNow = IsValid(OutConn) && OutConn->IsConnected();
+				const FString ToNow = IsValid(InConn) ? (InConn->IsConnected() ? TEXT("true") : TEXT("false")) : TEXT("null");
+				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"from\":%s,\"to\":%s,\"connectedAfter\":{\"from\":%s,\"to\":%s}%s}"), *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, bFromNow ? TEXT("true") : TEXT("false"), *ToNow, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
 			}
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -2401,7 +2564,9 @@ namespace
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
 
-	// Remove lightweight instances within radius (cleanup of misplaced lightweights).
+	// Removes lightweight buildables (foundations, walls, catwalks, pillars: the pieces the game
+	// keeps as instances, not actors) near a point the way a player's dismantle does: the piece
+	// leaves the world, look and collision, and its refund goes to the player (crate for the rest).
 	FMcpToolResult ToolLightweightRemove(const TSharedPtr<FJsonObject>& Args)
 	{
 		double X = 0, Y = 0, Z = 0, R = 50;
@@ -2409,15 +2574,23 @@ namespace
 		{
 			return {true, TEXT("{\"error\":\"arguments x,y required\"}")};
 		}
-		Args->TryGetNumberField(TEXT("z"), Z);
+		const bool bHasZ = Args->TryGetNumberField(TEXT("z"), Z);
 		Args->TryGetNumberField(TEXT("radius_m"), R);
+		FString NameFilter;
+		Args->TryGetStringField(TEXT("name"), NameFilter);
+		bool bApply = true;
+		Args->TryGetBoolField(TEXT("apply"), bApply);
+		bool bRefund = true;
+		Args->TryGetBoolField(TEXT("refund"), bRefund);
+		int32 Limit = 1000;
+		Args->TryGetNumberField(TEXT("limit"), Limit);
 		UWorld* World = GetGameWorld();
 		if (!World)
 		{
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, X, Y, Z, R, &Result]()
+		RunOnGameThread([&World, X, Y, Z, bHasZ, R, &NameFilter, bApply, bRefund, Limit, &Result]()
 		{
 			AFGLightweightBuildableSubsystem* LW = AFGLightweightBuildableSubsystem::Get(World);
 			if (!LW)
@@ -2426,31 +2599,77 @@ namespace
 				return;
 			}
 			const FVector Target(X * 100.0, Y * 100.0, Z * 100.0);
-			const double R2 = R * 100.0 * (R * 100.0);
-			int32 Removed = 0;
-			TArray<TSubclassOf<AFGBuildable>> Keys;
-			for (const auto& Kv : LW->GetAllLightweightBuildableInstances()) Keys.Add(Kv.Key);
-			for (TSubclassOf<AFGBuildable> Cls : Keys)
+			TArray<FLightweightBuildableInstanceRef> Refs;
+			for (const auto& Kv : LW->GetAllLightweightBuildableInstances())
 			{
-				const TArray<FRuntimeBuildableInstanceData>* Arr = nullptr;
-				for (const auto& Kv : LW->GetAllLightweightBuildableInstances())
-					if (Kv.Key == Cls) { Arr = &Kv.Value; break; }
-				if (!Arr) continue;
-				TArray<int32> Hits;
-				for (int32 i = 0; i < Arr->Num(); ++i)
+				if (!Kv.Key || (!NameFilter.IsEmpty() && !Kv.Key->GetName().Contains(NameFilter, ESearchCase::IgnoreCase)))
 				{
-					const FRuntimeBuildableInstanceData& D = (*Arr)[i];
-					if (!D.BuiltWithRecipe) continue;
-					if (FVector::DistSquared(D.Transform.GetTranslation(), Target) <= R2) Hits.Add(i);
+					continue;
 				}
-				for (int32 i = Hits.Num() - 1; i >= 0; --i)
+				for (int32 i = 0; i < Kv.Value.Num() && Refs.Num() < Limit; ++i)
 				{
-					LW->InvalidateRuntimeInstanceDataForIndex(Cls, Hits[i]);
-					LW->RemoveByInstanceIndex(Cls, Hits[i]);
-					++Removed;
+					const FRuntimeBuildableInstanceData& D = Kv.Value[i];
+					if (!D.BuiltWithRecipe)
+					{
+						continue;
+					}
+					const FVector L = D.Transform.GetTranslation();
+					const double Dist = bHasZ ? FVector::Dist(L, Target) : FVector::Dist2D(L, Target);
+					if (Dist > R * 100.0)
+					{
+						continue;
+					}
+					FLightweightBuildableInstanceRef& Ref = Refs.AddDefaulted_GetRef();
+					Ref.Initialize(LW, Kv.Key, i);
 				}
 			}
-			Result = FString::Printf(TEXT("{\"removed\":%d}"), Removed);
+
+			TArray<TSharedPtr<FJsonValue>> Pieces;
+			TArray<FInventoryStack> Refund;
+			int32 Removed = 0;
+			for (FLightweightBuildableInstanceRef& Ref : Refs)
+			{
+				if (!Ref.IsValid())
+				{
+					continue;
+				}
+				const FVector L = Ref.GetBuildableTransform().GetTranslation();
+				TArray<FInventoryStack> Part;
+				if (const AFGBuildable* Cdo = Ref.GetBuildableClass() ? Ref.GetBuildableClass()->GetDefaultObject<AFGBuildable>() : nullptr)
+				{
+					const FFGDynamicStruct* TypeData = Ref.GetTypeSpecificData();
+					Cdo->GetLightweightBuildableDismantleRefundReturns(World, Ref.GetBuiltWithRecipe(), TypeData ? *TypeData : FFGDynamicStruct(), Part);
+				}
+				const bool bRemoved = bApply && Ref.Remove();
+				if (bRemoved)
+				{
+					++Removed;
+					Refund.Append(Part);
+				}
+				TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+				J->SetStringField(TEXT("class"), Ref.GetBuildableClass() ? Ref.GetBuildableClass()->GetName() : TEXT("?"));
+				J->SetNumberField(TEXT("x"), L.X / 100.0);
+				J->SetNumberField(TEXT("y"), L.Y / 100.0);
+				J->SetNumberField(TEXT("z"), L.Z / 100.0);
+				J->SetBoolField(TEXT("removed"), bRemoved);
+				J->SetArrayField(TEXT("refund"), StacksToJson(Part));
+				Pieces.Add(MakeShared<FJsonValueObject>(J));
+			}
+
+			int32 ToPlayer = 0;
+			int32 ToCrate = 0;
+			if (bRefund && Refund.Num() > 0)
+			{
+				GiveRefund(World, Refund, Target, {}, ToPlayer, ToCrate);
+			}
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			Root->SetBoolField(TEXT("apply"), bApply);
+			Root->SetNumberField(TEXT("matched"), Refs.Num());
+			Root->SetNumberField(TEXT("removed"), Removed);
+			Root->SetNumberField(TEXT("refundedToPlayer"), ToPlayer);
+			Root->SetNumberField(TEXT("refundedToCrate"), ToCrate);
+			Root->SetArrayField(TEXT("pieces"), Pieces);
+			Result = FinishJson(Root);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -2520,6 +2739,33 @@ namespace
 	}
 }
 
+// The recipe that builds a buildable class, preferring a build-menu recipe over a built-in part's.
+TSubclassOf<UFGRecipe> RecipeForBuildable(UClass* BuildableClass)
+{
+	TSubclassOf<UFGRecipe> Integrated = nullptr;
+	for (TObjectIterator<UClass> It; It; ++It)
+	{
+		UClass* RClass = *It;
+		if (!RClass || !RClass->IsChildOf(UFGRecipe::StaticClass()) || RClass == UFGRecipe::StaticClass()) continue;
+		if (RClass->HasAnyClassFlags(EClassFlags::CLASS_Abstract | EClassFlags::CLASS_Deprecated)) continue;
+		const UFGRecipe* CDO = RClass->GetDefaultObject<UFGRecipe>();
+		if (!CDO) continue;
+		for (const FItemAmount& P : CDO->GetProducts())
+		{
+			UClass* PCls = P.ItemClass;
+			if (!PCls || !PCls->IsChildOf(UFGBuildingDescriptor::StaticClass())) continue;
+			if (UFGBuildingDescriptor::GetBuildableClass(TSubclassOf<UFGBuildingDescriptor>(PCls)) != BuildableClass) continue;
+			if (PCls->GetName().Contains(TEXT("integrated"), ESearchCase::IgnoreCase))
+			{
+				if (!Integrated) Integrated = RClass;
+				continue;
+			}
+			return RClass;
+		}
+	}
+	return Integrated;
+}
+
 FMcpToolResult ToolSpawnBuildable(const TSharedPtr<FJsonObject>& Args)
 {
 	FString Query;
@@ -2530,11 +2776,13 @@ FMcpToolResult ToolSpawnBuildable(const TSharedPtr<FJsonObject>& Args)
 	Args->TryGetNumberField(TEXT("y"), Y);
 	Args->TryGetNumberField(TEXT("z"), Z);
 	Args->TryGetNumberField(TEXT("yaw"), Yaw);
+	bool bCharge = false;
+	Args->TryGetBoolField(TEXT("charge"), bCharge);
 
 	UWorld* World = GetGameWorld();
 	if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
 	FString Result;
-	RunOnGameThread([&World, Query, X, Y, Z, Yaw, &Result]()
+	RunOnGameThread([&World, Query, X, Y, Z, Yaw, bCharge, &Result]()
 	{
 		TArray<FString> Near;
 		UClass* Cls = FindClassByPattern(AFGBuildable::StaticClass(), Query, Near);
@@ -2549,23 +2797,88 @@ FMcpToolResult ToolSpawnBuildable(const TSharedPtr<FJsonObject>& Args)
 			Result = FString::Printf(TEXT("{\"error\":\"buildable class not found for '%s'\",\"near\":[%s]}"), *Query, *NearJ);
 			return;
 		}
+		// charge: take the build cost from the player's inventory first and record the recipe on
+		// the building, so a later dismantle refunds it like a player-built one.
+		TSubclassOf<UFGRecipe> Recipe = nullptr;
+		FString CostJson = TEXT("null");
+		if (bCharge)
+		{
+			Recipe = RecipeForBuildable(Cls);
+			if (!Recipe)
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"no recipe builds %s, so it has no cost to charge\"}"), *Cls->GetName());
+				return;
+			}
+			APlayerController* PC = World->GetFirstPlayerController();
+			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+			UFGInventoryComponent* Inv = Char ? Char->GetInventory() : nullptr;
+			if (!Inv)
+			{
+				Result = TEXT("{\"error\":\"no player inventory to charge\"}");
+				return;
+			}
+			const TArray<FItemAmount> Cost = UFGRecipe::GetIngredients(World, Recipe);
+			FString Short;
+			CostJson = TEXT("[");
+			for (int32 i = 0; i < Cost.Num(); ++i)
+			{
+				const int32 Have = Inv->GetNumItems(Cost[i].ItemClass);
+				CostJson += FString::Printf(TEXT("%s{\"item\":\"%s\",\"amount\":%d,\"had\":%d}"), i ? TEXT(",") : TEXT(""),
+					*ItemName(Cost[i].ItemClass), Cost[i].Amount, Have);
+				if (Have < Cost[i].Amount)
+				{
+					Short += FString::Printf(TEXT("%s%s"), Short.IsEmpty() ? TEXT("") : TEXT(", "), *ItemName(Cost[i].ItemClass));
+				}
+			}
+			CostJson += TEXT("]");
+			if (!Short.IsEmpty())
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"not enough in the player's inventory: %s\",\"cost\":%s}"), *Short, *CostJson);
+				return;
+			}
+			for (const FItemAmount& C : Cost)
+			{
+				Inv->Remove(C.ItemClass, C.Amount);
+			}
+		}
 		FTransform T(FRotator(0.0, Yaw, 0.0), FVector(X * 100.0, Y * 100.0, Z * 100.0));
 		AFGBuildableSubsystem* BS = AFGBuildableSubsystem::Get(World);
 		AFGBuildable* B = nullptr;
 		if (BS)
 		{
 			B = BS->BeginSpawnBuildable(Cls, T);
-			if (B) UGameplayStatics::FinishSpawningActor(B, T);
+			if (B)
+			{
+				if (Recipe) B->SetBuiltWithRecipe(Recipe);
+				UGameplayStatics::FinishSpawningActor(B, T);
+			}
 		}
 		if (!B)
 		{
 			B = World->SpawnActorDeferred<AFGBuildable>(Cls, T, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
-			if (B) UGameplayStatics::FinishSpawningActor(B, T);
+			if (B)
+			{
+				if (Recipe) B->SetBuiltWithRecipe(Recipe);
+				UGameplayStatics::FinishSpawningActor(B, T);
+			}
+		}
+		if (!B)
+		{
+			int32 ToPlayer = 0, ToCrate = 0;
+			if (Recipe)
+			{
+				TArray<FInventoryStack> Back;
+				for (const FItemAmount& C : UFGRecipe::GetIngredients(World, Recipe)) Back.Add(FInventoryStack(C.Amount, C.ItemClass));
+				GiveRefund(World, Back, T.GetLocation(), {}, ToPlayer, ToCrate);
+			}
+			Result = FString::Printf(TEXT("{\"error\":\"the game did not spawn %s\",\"costReturned\":%s}"), *Cls->GetName(), Recipe ? TEXT("true") : TEXT("false"));
+			return;
 		}
 		const FVector L = B->GetActorLocation();
-		Result = FString::Printf(TEXT("{\"spawned\":\"%s\",\"at\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"root\":%s}"),
+		Result = FString::Printf(TEXT("{\"spawned\":\"%s\",\"at\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"root\":%s,\"charged\":%s,\"recipe\":%s}"),
 			*B->GetClass()->GetName(), L.X / 100.0, L.Y / 100.0, L.Z / 100.0,
-			B->GetRootComponent() ? TEXT("true") : TEXT("false"));
+			B->GetRootComponent() ? TEXT("true") : TEXT("false"), *CostJson,
+			Recipe ? *FString::Printf(TEXT("\"%s\""), *Recipe->GetName()) : TEXT("null"));
 	});
 	return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 }
@@ -3052,18 +3365,18 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_player_state","description":"Player position (meters), yaw, health, velocity.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"list_buildables","description":"List built machines/structures with class and location. Args: max (int, default 100).","inputSchema":{"type":"object","properties":{"max":{"type":"integer"}}}},
 	{"name":"get_buildables_summary","description":"Histogram of all built objects grouped by class name, sorted by count.","inputSchema":{"type":"object","properties":{}}},
-	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters). Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
+	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters): class, position, yaw. Includes lightweight pieces (foundations, walls, catwalks; marked lightweight: true) at their real positions. Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50), include_lightweight (default true).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"},"include_lightweight":{"type":"boolean"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
-	{"name":"list_storages","description":"Storage containers with contents (item names, counts). Args: limit (default 25), include_empty (bool), near_x/near_y/near_z + radius_m filter.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"},"include_empty":{"type":"boolean"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"}}}},
+	{"name":"list_storages","description":"Storage containers with contents: items (one entry per inventory slot) and totals (one per item). Args: limit (default 25), include_empty (bool), near_x/near_y/near_z + radius_m filter.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"},"include_empty":{"type":"boolean"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"}}}},
 	{"name":"set_recipe","description":"Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z","product"]}},
 	{"name":"get_ground_z","description":"Terrain/building surface Z (meters) at x,y via down-ward trace. Args: x,y (meters).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}},
 	{"name":"get_resource_nodes","description":"Resource nodes: resource name, purity (Impure/Normal/Pure), location in meters. Args: limit (default 60).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
 	{"name":"list_recipes","description":"Game crafting/build recipes (products + ingredients with display names; buildable recipes marked with hologram class). Args: item (substring filter on product names, e.g. 'conveyor'), limit (default 40).","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"limit":{"type":"integer"}}}},
 	{"name":"teleport_player","description":"Teleport the player to x,y,z in meters, with no fall speed carried over. Optional yaw and pitch (degrees) set where the camera looks: yaw 0 = +X (east), -90 = -Y (north), 90 = +Y (south); pitch positive looks up.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"pitch":{"type":"number"}},"required":["x","y","z"]}},
-	{"name":"lightweight_convert","description":"Convert lightweight instanced buildables (foundations!) into real actors within radius of a point.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y","z"]}},
+	{"name":"lightweight_convert","description":"Start the game's instance converter at a point: while it stands, lightweight pieces (foundations, walls, catwalks, pillars) within radius_m get temporary local actors, the same ones the build gun uses to aim at them. The pieces themselves stay lightweight: the game keeps these kinds lightweight always, and saves them that way. To remove them use lightweight_remove; find_buildables lists them with their real positions.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y","z"]}},
 	{"name":"lightweight_list","description":"List lightweight instanced buildables (foundations/walls) near x,y within radius_m: class, index, position.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y"]}},
-	{"name":"lightweight_remove","description":"Remove lightweight instanced buildables near x,y within radius_m (cleanup).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y"]}},
-	{"name":"spawn_buildable","description":"Spawn a buildable class directly (for special classes with no build recipe, e.g. Build_Hub_C). Args: query (exact class name preferred), x,y,z (meters), yaw (deg).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"}},"required":["query"]}},
+	{"name":"lightweight_remove","description":"Dismantle lightweight buildables (foundations, walls, ramps, catwalks, pillars, beams: pieces the game keeps as instances) near x,y (z optional: without it the radius is measured flat) within radius_m (default 50), as a player's dismantle does: they leave the world and their cost goes to the player's inventory, the rest into a crate. Args: name (class-name part filter), apply (default true; false lists what would go and its refund), refund (default true), limit (default 1000).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"refund":{"type":"boolean"},"limit":{"type":"integer"}},"required":["x","y"]}},
+	{"name":"spawn_buildable","description":"Spawn a buildable class directly (for special classes with no build recipe, e.g. Build_Hub_C). Args: query (exact class name preferred), x,y,z (meters), yaw (deg), charge (bool, default false: take the build cost from the player's inventory, refuse if short, and record the recipe so dismantle refunds it; without it the spawn is free and dismantle refunds nothing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"charge":{"type":"boolean"}},"required":["query"]}},
 	{"name":"move_buildable","description":"Move the nearest buildable whose class contains 'name' (from near_x/y/z within radius_m) to x,y,z. Useful for relocating stasis-parked buildables. Args: name, near_x,near_y,near_z, radius_m, x,y,z.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["name","x","y","z"]}},
 )json";
 	static const TCHAR* ToolsJsonA2 = LR"json(
@@ -3071,7 +3384,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
-	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
+	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate points the belt passes through at that height; a pole stands on the ground below each), max_steps (default 10), dry_run (bool). Every reply includes path: the spline points, length and poles as planned, so a dry run shows where the belt would run.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
 	static const TCHAR* ToolsJsonB = LR"json(
