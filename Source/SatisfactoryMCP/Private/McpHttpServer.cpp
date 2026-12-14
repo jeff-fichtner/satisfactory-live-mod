@@ -283,11 +283,24 @@ namespace
 			*Status, BodyUtf8.Length());
 
 		FTCHARToUTF8 RespUtf8(*Response);
-		int32 Sent = 0;
-		Client->Send((uint8*)RespUtf8.Get(), RespUtf8.Length(), Sent);
+		// A large body (a picture) can take several sends.
+		auto SendAll = [Client](const uint8* Data, int32 Length)
+		{
+			int32 Offset = 0;
+			while (Offset < Length)
+			{
+				int32 Sent = 0;
+				if (!Client->Send(Data + Offset, Length - Offset, Sent) || Sent <= 0)
+				{
+					return;
+				}
+				Offset += Sent;
+			}
+		};
+		SendAll((const uint8*)RespUtf8.Get(), RespUtf8.Length());
 		if (BodyUtf8.Length() > 0)
 		{
-			Client->Send((uint8*)BodyUtf8.Get(), BodyUtf8.Length(), Sent);
+			SendAll((const uint8*)BodyUtf8.Get(), BodyUtf8.Length());
 		}
 	}
 }

@@ -33,6 +33,7 @@
 #include "FGBuildableSubsystem.h" // FNetConstructionID lives here
 #include "FGLightweightBuildableSubsystem.h"
 #include "FGGamePhaseManager.h"
+#include "McpToolRegistry.h"
 #include "FGGameState.h"
 #include "FGSaveSession.h"
 #include "Buildables/FGBuildableFactory.h"
@@ -3088,7 +3089,12 @@ FString FMcpTools::GetToolsListJson()
 	if (BStr.EndsWith(TEXT("]"))) {
 		BStr.LeftChopInline(1);
 	}
-	return FString(ToolsJsonA) + FString(ToolsJsonA2) + BStr + FString(ToolsJsonRailroad) + TEXT("]");
+	FString Extra;
+	for (const FMcpExtraTool& Tool : GetMcpExtraTools())
+	{
+		Extra += TEXT(",") + Tool.SchemaJson;
+	}
+	return FString(ToolsJsonA) + FString(ToolsJsonA2) + BStr + FString(ToolsJsonRailroad) + Extra + TEXT("]");
 }
 
 FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJson)
@@ -3223,6 +3229,14 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("set_train_self_driving"))
 	{
 		return ToolSetTrainSelfDriving(Args);
+	}
+
+	for (const FMcpExtraTool& Tool : GetMcpExtraTools())
+	{
+		if (Tool.Name == ToolName)
+		{
+			return Tool.Run(Args);
+		}
 	}
 
 	FMcpToolResult Unknown;
