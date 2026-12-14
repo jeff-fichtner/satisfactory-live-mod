@@ -2380,6 +2380,43 @@ namespace
 		return false;
 	}
 
+	// True when every reason a hologram gives against placing it is FGCDInitializing or a soft
+	// warning (none at all counts too): the reasons Construct goes ahead with.
+	bool HoloOnlySoftReasons(AFGHologram* H)
+	{
+		TArray<TSubclassOf<UFGConstructDisqualifier>> Dq;
+		H->GetConstructDisqualifiers(Dq);
+		for (TSubclassOf<UFGConstructDisqualifier> D : Dq)
+		{
+			if (!D || !(LowerUnicode(D->GetName()).Contains(TEXT("initializing")) || UFGConstructDisqualifier::GetIsSoftDisqualifier(D)))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// One frame for a hologram and the child holograms it shows (supports, ends).
+	void HoloTickWithChildren(AFGHologram* H)
+	{
+		if (!H->HasActorBegunPlay())
+		{
+			H->DispatchBeginPlay();
+		}
+		H->Tick(0.05f);
+		for (AFGHologram* Child : H->GetHologramChildren())
+		{
+			if (Child && IsValid(Child))
+			{
+				if (!Child->HasActorBegunPlay())
+				{
+					Child->DispatchBeginPlay();
+				}
+				Child->Tick(0.05f);
+			}
+		}
+	}
+
 	FMcpToolResult ToolBuildBelt(const TSharedPtr<FJsonObject>& Args)
 	{
 		double FX = 0, FY = 0, FZ = 0, TX = 0, TY = 0, TZ = 0;
@@ -2521,15 +2558,15 @@ namespace
 			};
 			// One click as a player makes it: aim, let the hologram settle, click. 1: the game
 			// reports the line placed; 0: the click moved it to its next step; -1: refused throughout.
+			// A hologram and each support it shows keep FGCDInitializing until they have ticked a few
+			// frames. Construct goes ahead with it (FinishHoloBuild), and so does a click: after a few
+			// frames, when only initializing or soft reasons remain, they are cleared before clicking.
 			auto Click = [&](AFGHologram* Ho, const FHitResult& Aim, TFunctionRef<void()> AfterAim) -> int32
 			{
 				AFGSplineHologram* SH = Cast<AFGSplineHologram>(Ho);
 				const ESplineHologramBuildStep Before = SH ? SH->GetCurrentBuildStep() : ESplineHologramBuildStep::SHBS_FindStart;
-				if (!Ho->HasActorBegunPlay())
-				{
-					Ho->DispatchBeginPlay();
-				}
-				for (int32 t = 0; t < 40; ++t)
+				auto Moved = [&]() { return SH && SH->GetCurrentBuildStep() != Before; };
+				for (int32 t = 0; t < 100; ++t)
 				{
 					Ho->UpdateHologramPlacement(Aim);
 					AfterAim();
@@ -2537,11 +2574,30 @@ namespace
 					{
 						return 1;
 					}
-					if (SH && SH->GetCurrentBuildStep() != Before)
+					if (Moved())
 					{
 						return 0;
 					}
-					Ho->Tick(0.05f);
+					if (t >= 4 && HoloOnlySoftReasons(Ho))
+					{
+						Ho->ResetConstructDisqualifiers();
+						for (AFGHologram* Child : Ho->GetHologramChildren())
+						{
+							if (Child && IsValid(Child))
+							{
+								Child->ResetConstructDisqualifiers();
+							}
+						}
+						if (Ho->DoMultiStepPlacement(true))
+						{
+							return 1;
+						}
+						if (Moved())
+						{
+							return 0;
+						}
+					}
+					HoloTickWithChildren(Ho);
 				}
 				return -1;
 			};
@@ -2652,6 +2708,11 @@ namespace
 				bool bStartForced = false;
 				bool bEndForced = false;
 				bool bPlaced = false;
+				// Which aim each step took: the first that the game accepted.
+				const TCHAR* StartAimUsed = LegFromConn ? TEXT("connector") : TEXT("surface");
+				const TCHAR* StartHeightAimUsed = TEXT("level");
+				const TCHAR* EndAimUsed = LegToConn ? TEXT("connector") : TEXT("surface");
+				const TCHAR* EndHeightAimUsed = TEXT("level");
 				if (AFGSplineHologram* SH = Cast<AFGSplineHologram>(H))
 				{
 					// Belts, pipes, hypertubes and tracks: each click answers the step the game is on.
@@ -2660,17 +2721,50 @@ namespace
 						int32 Clicked = -1;
 						switch (SH->GetCurrentBuildStep())
 						{
+						// A free end that the game will not take from the surface below its point is
+						// aimed at the same spot as a bare point, then at the point asked; a height
+						// that the level aim does not set is aimed at the point asked.
 						case ESplineHologramBuildStep::SHBS_FindStart:
 							Clicked = Click(H, StartAim, [] {});
+							if (Clicked == -1 && !LegFromConn)
+							{
+								StartAimUsed = TEXT("surfacePoint");
+								Clicked = Click(H, MakePointHit(StartAim.Location, nullptr, FVector::UpVector), [] {});
+							}
+							if (Clicked == -1 && !LegFromConn)
+							{
+								StartAimUsed = TEXT("askedPoint");
+								Clicked = Click(H, MakePointHit(LegFrom, nullptr, FVector::UpVector), [] {});
+							}
 							break;
 						case ESplineHologramBuildStep::SHBS_AdjustStartingPole:
 							Clicked = Click(H, StartHeight, [&] { HoldHeight(H, 0, StartHeight, LegFrom.Z, bStartForced); });
+							if (Clicked == -1)
+							{
+								StartHeightAimUsed = TEXT("askedPoint");
+								Clicked = Click(H, MakePointHit(LegFrom, nullptr, FVector::UpVector), [&] { HoldHeight(H, 0, StartHeight, LegFrom.Z, bStartForced); });
+							}
 							break;
 						case ESplineHologramBuildStep::SHBS_PlacePoleOrSnapEnding:
 							Clicked = Click(H, EndAim, [] {});
+							if (Clicked == -1 && !LegToConn)
+							{
+								EndAimUsed = TEXT("surfacePoint");
+								Clicked = Click(H, MakePointHit(EndAim.Location, nullptr, FVector::UpVector), [] {});
+							}
+							if (Clicked == -1 && !LegToConn)
+							{
+								EndAimUsed = TEXT("askedPoint");
+								Clicked = Click(H, MakePointHit(LegTo, nullptr, FVector::UpVector), [] {});
+							}
 							break;
 						default:
 							Clicked = Click(H, EndHeight, [&] { HoldHeight(H, 1, EndHeight, LegTo.Z, bEndForced); });
+							if (Clicked == -1)
+							{
+								EndHeightAimUsed = TEXT("askedPoint");
+								Clicked = Click(H, MakePointHit(LegTo, nullptr, FVector::UpVector), [&] { HoldHeight(H, 1, EndHeight, LegTo.Z, bEndForced); });
+							}
 							break;
 						}
 						if (Clicked == 1)
@@ -2691,8 +2785,9 @@ namespace
 				}
 				else
 				{
-					// Lifts: aim at the start and click, then keep aiming at the end and clicking
-					// until the game reports the lift placed.
+					// Lifts: aim at the start and click, then keep aiming at the top (a connector, or
+					// the point asked) and clicking until the game reports the lift placed.
+					const FHitResult LiftTop = LegToConn ? EndAim : MakePointHit(LegTo, nullptr, FVector::UpVector);
 					H->UpdateHologramPlacement(StartAim);
 					for (int32 i = 0; i < MaxSteps && !bPlaced; ++i)
 					{
@@ -2701,7 +2796,7 @@ namespace
 							bPlaced = true;
 							break;
 						}
-						H->UpdateHologramPlacement(EndAim);
+						H->UpdateHologramPlacement(LiftTop);
 						if (!H->HasActorBegunPlay())
 						{
 							H->DispatchBeginPlay();
@@ -2714,7 +2809,7 @@ namespace
 								bPlaced = true;
 								break;
 							}
-							H->UpdateHologramPlacement(EndAim);
+							H->UpdateHologramPlacement(LiftTop);
 						}
 					}
 				}
@@ -2723,7 +2818,8 @@ namespace
 					const FString Dq = HoloDisqualifierText(H);
 					const TCHAR* Step = StepName(H);
 					H->Destroy();
-					Failure = FString::Printf(TEXT("\"error\":\"line placement did not complete\",\"kind\":\"%s\",\"leg\":%d,\"stuckAt\":\"%s\",\"reasons\":\"%s\""), LineKindName(Kind), Leg, Step, *Dq);
+					Failure = FString::Printf(TEXT("\"error\":\"line placement did not complete\",\"kind\":\"%s\",\"leg\":%d,\"stuckAt\":\"%s\",\"reasons\":\"%s\",\"aims\":{\"start\":\"%s\",\"startHeight\":\"%s\",\"end\":\"%s\",\"endHeight\":\"%s\"}"),
+						LineKindName(Kind), Leg, Step, *Dq, StartAimUsed, StartHeightAimUsed, EndAimUsed, EndHeightAimUsed);
 					break;
 				}
 
@@ -2737,9 +2833,10 @@ namespace
 				{
 					const FString FromNow = !bBuilt ? TEXT("null") : IsValid(LegFromConn) ? (LineConnIsConnected(LegFromConn) ? TEXT("true") : TEXT("false")) : TEXT("null");
 					const FString ToNow = !bBuilt ? TEXT("null") : IsValid(LegToConn) ? (LineConnIsConnected(LegToConn) ? TEXT("true") : TEXT("false")) : TEXT("null");
-					LegResult = LegResult.LeftChop(1) + FString::Printf(TEXT(",\"product\":\"%s\",\"kind\":\"%s\",\"from\":%s,\"to\":%s,\"connectedAfter\":{\"from\":%s,\"to\":%s},\"supportHeightSet\":{\"start\":%s,\"end\":%s},\"path\":%s%s}"),
+					LegResult = LegResult.LeftChop(1) + FString::Printf(TEXT(",\"product\":\"%s\",\"kind\":\"%s\",\"from\":%s,\"to\":%s,\"connectedAfter\":{\"from\":%s,\"to\":%s},\"supportHeightSet\":{\"start\":%s,\"end\":%s},\"aims\":{\"start\":\"%s\",\"startHeight\":\"%s\",\"end\":\"%s\",\"endHeight\":\"%s\"},\"path\":%s%s}"),
 						*ProductName, LineKindName(Kind), LegFromInfo.IsEmpty() ? TEXT("null") : *LegFromInfo, LegToInfo.IsEmpty() ? TEXT("null") : *LegToInfo, *FromNow, *ToNow,
-						bStartForced ? TEXT("true") : TEXT("false"), bEndForced ? TEXT("true") : TEXT("false"), *PathJson,
+						bStartForced ? TEXT("true") : TEXT("false"), bEndForced ? TEXT("true") : TEXT("false"),
+						StartAimUsed, StartHeightAimUsed, EndAimUsed, EndHeightAimUsed, *PathJson,
 						ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
 				}
 				Legs.Add(LegResult);
