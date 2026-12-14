@@ -1820,8 +1820,9 @@ namespace
 					BH->SetMaxZoopAmount(Longest);
 				}
 				BH->SetZoopAmount(Zoop);
-				ModesJson += FString::Printf(TEXT(",\"zoop\":{\"asked\":[%d,%d,%d],\"instances\":%d,\"gameMax\":%d}"),
-					Zoop.X, Zoop.Y, Zoop.Z, BH->GetZoopInstanceTransforms().Num(), GameMax);
+				// pieces counts the first piece with the extra ones (instances).
+				ModesJson += FString::Printf(TEXT(",\"zoop\":{\"asked\":[%d,%d,%d],\"pieces\":%d,\"instances\":%d,\"gameMax\":%d}"),
+					Zoop.X, Zoop.Y, Zoop.Z, BH->GetZoopInstanceTransforms().Num() + 1, BH->GetZoopInstanceTransforms().Num(), GameMax);
 			}
 
 			// Conveyor/pipeline attachments (splitters, mergers) must snap onto an existing
@@ -2304,6 +2305,81 @@ namespace
 		return Best;
 	}
 
+	// The buildable class a line recipe builds.
+	UClass* LineBuildableClass(TSubclassOf<UFGRecipe> Recipe)
+	{
+		for (const FItemAmount& P : UFGRecipe::GetProducts(Recipe))
+		{
+			UClass* PCls = P.ItemClass;
+			if (!PCls || !PCls->IsChildOf(UFGBuildingDescriptor::StaticClass()))
+			{
+				continue;
+			}
+			if (UClass* Bld = UFGBuildingDescriptor::GetBuildableClass(TSubclassOf<UFGBuildingDescriptor>(PCls)).Get())
+			{
+				return Bld;
+			}
+		}
+		return nullptr;
+	}
+
+	// The free end of a line of LineClass nearest P within RadiusUU: where the next line of a
+	// route starts.
+	UFGConnectionComponent* LineFindFreeEnd(UWorld* World, const FVector& P, double RadiusUU, UClass* LineClass, FString& OutInfo)
+	{
+		UFGConnectionComponent* Best = nullptr;
+		double BestDist = RadiusUU;
+		for (TActorIterator<AFGBuildable> It(World); It; ++It)
+		{
+			AFGBuildable* Bld = *It;
+			if (!Bld || !IsValid(Bld) || !Bld->IsA(LineClass))
+			{
+				continue;
+			}
+			TArray<UFGConnectionComponent*> Comps;
+			Bld->GetComponents<UFGConnectionComponent>(Comps);
+			for (UFGConnectionComponent* C : Comps)
+			{
+				if (!C || LineConnIsConnected(C))
+				{
+					continue;
+				}
+				const double D = FVector::Dist(C->GetComponentLocation(), P);
+				if (D <= BestDist)
+				{
+					Best = C;
+					BestDist = D;
+				}
+			}
+		}
+		if (Best)
+		{
+			OutInfo = FString::Printf(TEXT("{\"class\":\"%s\",\"distance_m\":%.1f,\"connectedBefore\":false}"), *Best->GetOwner()->GetClass()->GetName(), BestDist / 100.0);
+		}
+		return Best;
+	}
+
+	// The world position of the last point of a line hologram's spline.
+	bool LineSplineEnd(AFGHologram* H, FVector& Out)
+	{
+		for (UClass* C = H->GetClass(); C; C = C->GetSuperClass())
+		{
+			FObjectProperty* SplineProp = FindFProperty<FObjectProperty>(C, TEXT("mSplineComponent"));
+			if (!SplineProp)
+			{
+				continue;
+			}
+			const USplineComponent* Spline = Cast<USplineComponent>(SplineProp->GetObjectPropertyValue_InContainer(H));
+			if (!Spline || Spline->GetNumberOfSplinePoints() == 0)
+			{
+				return false;
+			}
+			Out = Spline->GetLocationAtSplinePoint(Spline->GetNumberOfSplinePoints() - 1, ESplineCoordinateSpace::World);
+			return true;
+		}
+		return false;
+	}
+
 	FMcpToolResult ToolBuildBelt(const TSharedPtr<FJsonObject>& Args)
 	{
 		double FX = 0, FY = 0, FZ = 0, TX = 0, TY = 0, TZ = 0;
@@ -2368,7 +2444,7 @@ namespace
 
 			// Each end snaps to a connector within radius_m when there is one (a belt starts at an
 			// output and ends at an input; pipes, hypertubes and tracks take any free end), and
-			// otherwise starts on the surface below the point or ends free at the point.
+			// otherwise stands on a support on the surface below the point, raised to its height.
 			FString AInfo, BInfo;
 			UFGConnectionComponent* OutConn = nullptr;
 			UFGConnectionComponent* InConn = nullptr;
@@ -2385,147 +2461,315 @@ namespace
 
 			APlayerController* PC = World->GetFirstPlayerController();
 			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+			UClass* LineClass = LineBuildableClass(Recipe);
 
-			FHitResult HitFrom;
-			FVector P0 = A;
-			if (OutConn)
+			// The surface straight below P, which a player aims at to stand a support there.
+			auto GroundBelow = [&](const FVector& P, FHitResult& Out) -> bool
 			{
-				P0 = OutConn->GetComponentLocation();
-				HitFrom = MakePointHit(P0, OutConn->GetOwner(), OutConn->GetForwardVector());
-			}
-			else
+				FCollisionQueryParams Q(SCENE_QUERY_STAT(McpLineGround), true, Char);
+				return World->LineTraceSingleByChannel(Out, P + FVector(0, 0, 100.0), P - FVector(0, 0, 10000.0), ECC_Visibility, Q);
+			};
+			// What a player aims at to raise a support to height Zcm: a level ray from the player's
+			// side through the point at that height on the support's vertical axis.
+			auto HeightAim = [&](const FVector& Base, double Zcm) -> FHitResult
 			{
-				FCollisionQueryParams StartQuery(SCENE_QUERY_STAT(McpLineStart), true, Char);
-				if (World->LineTraceSingleByChannel(HitFrom, A + FVector(0, 0, 100.0), A - FVector(0, 0, 10000.0), ECC_Visibility, StartQuery))
+				const FVector Axis(Base.X, Base.Y, Zcm);
+				FVector Dir = Char ? Axis - Char->GetActorLocation() : FVector(1.0, 0.0, 0.0);
+				Dir.Z = 0.0;
+				if (!Dir.Normalize())
 				{
-					P0 = HitFrom.Location;
+					Dir = FVector(1.0, 0.0, 0.0);
 				}
-				else
-				{
-					HitFrom = MakePointHit(A, nullptr, FVector(0.f, 0.f, 1.f));
-				}
-			}
-			AFGHologram* H = AFGHologram::SpawnHologramFromRecipe(Recipe, Char ? (AActor*)Char : (AActor*)World->GetWorldSettings(), P0, Char);
-			if (!H)
+				FHitResult Aim = MakePointHit(Axis, nullptr, -Dir);
+				Aim.TraceStart = Axis - Dir * 2000.0;
+				Aim.TraceEnd = Axis + Dir * 2000.0;
+				return Aim;
+			};
+			auto ConnAim = [](UFGConnectionComponent* C) -> FHitResult
 			{
-				Result = FString::Printf(TEXT("{\"error\":\"line hologram spawn failed for recipe %s\"}"), *Recipe->GetName());
-				return;
-			}
-
-			const FHitResult HitTo = InConn
-				? MakePointHit(InConn->GetComponentLocation(), InConn->GetOwner(), InConn->GetForwardVector())
-				: MakePointHit(B, nullptr, FVector(0.f, 0.f, 1.f));
-
-			// Native build modes: read mBuildModeStraight / mBuildModeCurve off the
-			// hologram (blueprint classes, names not hardcoded) and override.
+				return MakePointHit(C->GetComponentLocation(), C->GetOwner(), C->GetForwardVector());
+			};
+			// The support hologram at one end of a line (0 start, 1 end), where the line has them.
+			auto EndSupport = [](AFGHologram* Ho, int32 Index) -> AFGPoleHologram*
+			{
+				for (UClass* C = Ho->GetClass(); C; C = C->GetSuperClass())
+				{
+					if (FObjectProperty* PoleProp = FindFProperty<FObjectProperty>(C, TEXT("mChildPoleHologram")))
+					{
+						return Index < PoleProp->ArrayDim ? Cast<AFGPoleHologram>(PoleProp->GetObjectPropertyValue(PoleProp->ContainerPtrToValuePtr<void>(Ho, Index))) : nullptr;
+					}
+				}
+				return nullptr;
+			};
+			// After the game has set a support's height from the aim: when that is not the height
+			// asked, set it directly and let the line follow, as the game does after each aim.
+			auto HoldHeight = [&](AFGHologram* Ho, int32 Index, const FHitResult& Aim, double Zcm, bool& bForced)
+			{
+				AFGPoleHologram* Pole = EndSupport(Ho, Index);
+				if (!Pole || Pole->IsHidden())
+				{
+					return;
+				}
+				const double Want = Zcm - Pole->GetActorLocation().Z;
+				if (FMath::Abs(Pole->GetPoleHeight() - Want) <= 25.0)
+				{
+					return;
+				}
+				Pole->SetPoleHeight(static_cast<float>(Want));
+				Ho->PostHologramPlacement(Aim, false);
+				bForced = true;
+			};
+			// One click as a player makes it: aim, let the hologram settle, click. 1: the game
+			// reports the line placed; 0: the click moved it to its next step; -1: refused throughout.
+			auto Click = [&](AFGHologram* Ho, const FHitResult& Aim, TFunctionRef<void()> AfterAim) -> int32
+			{
+				AFGSplineHologram* SH = Cast<AFGSplineHologram>(Ho);
+				const ESplineHologramBuildStep Before = SH ? SH->GetCurrentBuildStep() : ESplineHologramBuildStep::SHBS_FindStart;
+				if (!Ho->HasActorBegunPlay())
+				{
+					Ho->DispatchBeginPlay();
+				}
+				for (int32 t = 0; t < 40; ++t)
+				{
+					Ho->UpdateHologramPlacement(Aim);
+					AfterAim();
+					if (Ho->DoMultiStepPlacement(true))
+					{
+						return 1;
+					}
+					if (SH && SH->GetCurrentBuildStep() != Before)
+					{
+						return 0;
+					}
+					Ho->Tick(0.05f);
+				}
+				return -1;
+			};
+			auto StepName = [](AFGHologram* Ho) -> const TCHAR*
+			{
+				AFGSplineHologram* SH = Cast<AFGSplineHologram>(Ho);
+				if (!SH)
+				{
+					return TEXT("placement");
+				}
+				switch (SH->GetCurrentBuildStep())
+				{
+				case ESplineHologramBuildStep::SHBS_FindStart: return TEXT("start");
+				case ESplineHologramBuildStep::SHBS_AdjustStartingPole: return TEXT("start height");
+				case ESplineHologramBuildStep::SHBS_PlacePoleOrSnapEnding: return TEXT("end");
+				case ESplineHologramBuildStep::SHBS_AdjustPole: return TEXT("end height");
+				default: return TEXT("placement");
+				}
+			};
+			// Native build modes: read mBuildModeStraight / mBuildModeCurve off the hologram
+			// (blueprint classes, names not hardcoded) and override.
 			FString ModeNote;
-			if (!BeltMode.IsEmpty())
+			auto ApplyMode = [&](AFGHologram* Ho)
 			{
+				if (BeltMode.IsEmpty())
+				{
+					return;
+				}
 				const bool bCurve = BeltMode.Equals(TEXT("curve"), ESearchCase::IgnoreCase);
 				const FName PropName(bCurve ? TEXT("mBuildModeCurve") : TEXT("mBuildModeStraight"));
 				UClass* ModeCls = nullptr;
-				for (UClass* C = H->GetClass(); C && !ModeCls; C = C->GetSuperClass())
+				for (UClass* C = Ho->GetClass(); C && !ModeCls; C = C->GetSuperClass())
 				{
 					if (FClassProperty* CP = FindFProperty<FClassProperty>(C, PropName))
 					{
-						ModeCls = Cast<UClass>(CP->GetObjectPropertyValue_InContainer(H));
+						ModeCls = Cast<UClass>(CP->GetObjectPropertyValue_InContainer(Ho));
 					}
 				}
 				if (ModeCls)
 				{
-					H->SetBuildModeOverride(ModeCls);
+					Ho->SetBuildModeOverride(ModeCls);
 					ModeNote = bCurve ? TEXT("curve") : TEXT("straight");
 				}
 				else
 				{
 					ModeNote = FString::Printf(TEXT("mode '%s' unavailable"), *BeltMode);
 				}
-			}
+			};
 
-			// Simulate the player: aim at the output connector (hologram snaps), click,
-			// then keep aiming at the input connector and clicking until the spline
-			// hologram reports its placement as finished. The game routes the spline
-			// (bends, inclines, support poles) and connects both ends in Construct.
-			H->UpdateHologramPlacement(HitFrom);
-			for (const FVector& VP : ViaPts)
+			// One leg per stop: from the start to each via point in turn, then to the end. The game
+			// places one line per placement, so each via point ends a line on a support at that
+			// height and the next line starts on its end, as a player builds a route.
+			TArray<FVector> Stops = ViaPts;
+			Stops.Add(B);
+			TArray<FString> Legs;
+			UFGConnectionComponent* LegFromConn = OutConn;
+			FString LegFromInfo = AInfo;
+			FVector LegFrom = A;
+			FString Failure;
+			bool bAllOk = true;
+			for (int32 Leg = 0; Leg < Stops.Num(); ++Leg)
 			{
-				// As a player does: aim at the ground below the point and click to stand a pole
-				// there, then aim at the height wanted and click again to set the pole's height.
-				FVector Ground = VP;
-				FHitResult GroundHit;
-				FCollisionQueryParams GroundQuery(SCENE_QUERY_STAT(McpBeltVia), true, H);
-				if (World->LineTraceSingleByChannel(GroundHit, VP + FVector(0, 0, 100.0), VP - FVector(0, 0, 10000.0), ECC_WorldStatic, GroundQuery))
+				const bool bLast = Leg == Stops.Num() - 1;
+				UFGConnectionComponent* LegToConn = bLast ? InConn : nullptr;
+				const FString LegToInfo = bLast ? BInfo : FString();
+				const FVector LegTo = Stops[Leg];
+
+				// Each end either snaps to a connector or stands on a support on the surface below
+				// its point, raised to the point's height.
+				FHitResult StartAim;
+				FVector StartBase = LegFrom;
+				if (LegFromConn)
 				{
-					Ground = GroundHit.Location;
+					StartAim = ConnAim(LegFromConn);
 				}
-				H->UpdateHologramPlacement(MakePointHit(Ground, GroundHit.GetActor(), FVector(0.f, 0.f, 1.f)));
-				H->DoMultiStepPlacement(true);
-				H->UpdateHologramPlacement(MakePointHit(VP, nullptr, FVector(0.f, 0.f, 1.f)));
-				H->DoMultiStepPlacement(true);
-			}
-			bool bDone = false;
-			for (int32 i = 0; i < MaxSteps && !bDone; ++i)
-			{
-				if (H->DoMultiStepPlacement(true))
+				else if (GroundBelow(LegFrom, StartAim))
 				{
-					bDone = true;
+					StartBase = StartAim.Location;
+				}
+				else
+				{
+					StartAim = MakePointHit(LegFrom, nullptr, FVector::UpVector);
+				}
+				FHitResult EndAim;
+				FVector EndBase = LegTo;
+				if (LegToConn)
+				{
+					EndAim = ConnAim(LegToConn);
+				}
+				else if (GroundBelow(LegTo, EndAim))
+				{
+					EndBase = EndAim.Location;
+				}
+				else
+				{
+					EndAim = MakePointHit(LegTo, nullptr, FVector::UpVector);
+				}
+				const FHitResult StartHeight = HeightAim(StartBase, LegFrom.Z);
+				const FHitResult EndHeight = HeightAim(EndBase, LegTo.Z);
+
+				AFGHologram* H = AFGHologram::SpawnHologramFromRecipe(Recipe, Char ? (AActor*)Char : (AActor*)World->GetWorldSettings(), StartAim.Location, Char);
+				if (!H)
+				{
+					Failure = FString::Printf(TEXT("\"error\":\"line hologram spawn failed for recipe %s\""), *Recipe->GetName());
 					break;
 				}
-				H->UpdateHologramPlacement(HitTo);
-				// Same trick as FinishHoloBuild: the game keeps FGCDInitializing on
-				// the list until the hologram ticks a few times; pump its Tick() so
-				// multi-step placement can actually finish within one synchronous call.
-				if (!H->HasActorBegunPlay())
+				ApplyMode(H);
+				bool bStartForced = false;
+				bool bEndForced = false;
+				bool bPlaced = false;
+				if (AFGSplineHologram* SH = Cast<AFGSplineHologram>(H))
 				{
-					H->DispatchBeginPlay();
-				}
-				for (int32 t = 0; t < 20 && !bDone; ++t)
-				{
-					H->Tick(0.05f);
-					if (H->DoMultiStepPlacement(true))
+					// Belts, pipes, hypertubes and tracks: each click answers the step the game is on.
+					for (int32 Guard = 0; Guard < MaxSteps && !bPlaced; ++Guard)
 					{
-						bDone = true;
-						break;
+						int32 Clicked = -1;
+						switch (SH->GetCurrentBuildStep())
+						{
+						case ESplineHologramBuildStep::SHBS_FindStart:
+							Clicked = Click(H, StartAim, [] {});
+							break;
+						case ESplineHologramBuildStep::SHBS_AdjustStartingPole:
+							Clicked = Click(H, StartHeight, [&] { HoldHeight(H, 0, StartHeight, LegFrom.Z, bStartForced); });
+							break;
+						case ESplineHologramBuildStep::SHBS_PlacePoleOrSnapEnding:
+							Clicked = Click(H, EndAim, [] {});
+							break;
+						default:
+							Clicked = Click(H, EndHeight, [&] { HoldHeight(H, 1, EndHeight, LegTo.Z, bEndForced); });
+							break;
+						}
+						if (Clicked == 1)
+						{
+							bPlaced = true;
+						}
+						else if (Clicked == -1)
+						{
+							break;
+						}
 					}
-					H->UpdateHologramPlacement(HitTo);
 				}
-			}
-			if (!bDone)
-			{
-				// Dry-run parity: if the only remaining disqualifiers are init/soft,
-				// let FinishHoloBuild's dry path report validity instead of failing.
-				bool bSoftOnly = true;
-				TArray<TSubclassOf<UFGConstructDisqualifier>> DqBelt;
-				H->GetConstructDisqualifiers(DqBelt);
-				for (TSubclassOf<UFGConstructDisqualifier> D : DqBelt)
+				else if (Stops.Num() > 1)
 				{
-					if (!D || !(LowerUnicode(D->GetName()).Contains(TEXT("initializing")) || UFGConstructDisqualifier::GetIsSoftDisqualifier(D)))
+					H->Destroy();
+					Failure = FString::Printf(TEXT("\"error\":\"via points need a belt, pipe, hypertube or track: %s is placed in one piece\""), *ProductName);
+					break;
+				}
+				else
+				{
+					// Lifts: aim at the start and click, then keep aiming at the end and clicking
+					// until the game reports the lift placed.
+					H->UpdateHologramPlacement(StartAim);
+					for (int32 i = 0; i < MaxSteps && !bPlaced; ++i)
 					{
-						bSoftOnly = false;
-						break;
+						if (H->DoMultiStepPlacement(true))
+						{
+							bPlaced = true;
+							break;
+						}
+						H->UpdateHologramPlacement(EndAim);
+						if (!H->HasActorBegunPlay())
+						{
+							H->DispatchBeginPlay();
+						}
+						for (int32 t = 0; t < 20 && !bPlaced; ++t)
+						{
+							H->Tick(0.05f);
+							if (H->DoMultiStepPlacement(true))
+							{
+								bPlaced = true;
+								break;
+							}
+							H->UpdateHologramPlacement(EndAim);
+						}
 					}
 				}
-				if (!(bDry && bSoftOnly))
+				if (!bPlaced)
 				{
 					const FString Dq = HoloDisqualifierText(H);
+					const TCHAR* Step = StepName(H);
 					H->Destroy();
-					Result = FString::Printf(TEXT("{\"error\":\"line placement did not complete\",\"kind\":\"%s\",\"reasons\":\"%s\"}"), LineKindName(Kind), *Dq);
-					return;
+					Failure = FString::Printf(TEXT("\"error\":\"line placement did not complete\",\"kind\":\"%s\",\"leg\":%d,\"stuckAt\":\"%s\",\"reasons\":\"%s\""), LineKindName(Kind), Leg, Step, *Dq);
+					break;
+				}
+
+				FVector EndPoint = LegTo;
+				LineSplineEnd(H, EndPoint);
+				const FString PathJson = BeltPathJson(H);
+				FString LegResult = FinishHoloBuild(H, World, TEXT("build_line"), bDry);
+				const bool bBuilt = LegResult.StartsWith(TEXT("{\"built\""));
+				const bool bValidDry = LegResult.StartsWith(TEXT("{\"dryRun\":true,\"valid\":true"));
+				if (LegResult.EndsWith(TEXT("}")) && (bBuilt || LegResult.StartsWith(TEXT("{\"dryRun\""))))
+				{
+					const FString FromNow = !bBuilt ? TEXT("null") : IsValid(LegFromConn) ? (LineConnIsConnected(LegFromConn) ? TEXT("true") : TEXT("false")) : TEXT("null");
+					const FString ToNow = !bBuilt ? TEXT("null") : IsValid(LegToConn) ? (LineConnIsConnected(LegToConn) ? TEXT("true") : TEXT("false")) : TEXT("null");
+					LegResult = LegResult.LeftChop(1) + FString::Printf(TEXT(",\"product\":\"%s\",\"kind\":\"%s\",\"from\":%s,\"to\":%s,\"connectedAfter\":{\"from\":%s,\"to\":%s},\"supportHeightSet\":{\"start\":%s,\"end\":%s},\"path\":%s%s}"),
+						*ProductName, LineKindName(Kind), LegFromInfo.IsEmpty() ? TEXT("null") : *LegFromInfo, LegToInfo.IsEmpty() ? TEXT("null") : *LegToInfo, *FromNow, *ToNow,
+						bStartForced ? TEXT("true") : TEXT("false"), bEndForced ? TEXT("true") : TEXT("false"), *PathJson,
+						ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
+				}
+				Legs.Add(LegResult);
+				if (!(bBuilt || bValidDry))
+				{
+					bAllOk = false;
+					if (!bDry)
+					{
+						break;
+					}
+				}
+				// The next leg starts on this one's end: snapped to it when it was built.
+				LegFrom = LegTo;
+				LegFromConn = nullptr;
+				LegFromInfo.Empty();
+				if (bBuilt && LineClass)
+				{
+					LegFromConn = LineFindFreeEnd(World, EndPoint, 150.0, LineClass, LegFromInfo);
 				}
 			}
 
-			const FString PathJson = BeltPathJson(H);
-			Result = FinishHoloBuild(H, World, TEXT("build_belt"), bDry);
-			if (Result.EndsWith(TEXT("}")))
+			if (Stops.Num() == 1)
 			{
-				Result = Result.LeftChop(1) + TEXT(",\"path\":") + PathJson + TEXT("}");
+				Result = Legs.Num() == 1 ? Legs[0] : TEXT("{") + Failure + TEXT("}");
+				return;
 			}
-			if (Result.StartsWith(TEXT("{\"built\"")))
-			{
-				const FString FromNow = IsValid(OutConn) ? (LineConnIsConnected(OutConn) ? TEXT("true") : TEXT("false")) : TEXT("null");
-				const FString ToNow = IsValid(InConn) ? (LineConnIsConnected(InConn) ? TEXT("true") : TEXT("false")) : TEXT("null");
-				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"kind\":\"%s\",\"from\":%s,\"to\":%s,\"connectedAfter\":{\"from\":%s,\"to\":%s}%s}"), *ProductName, LineKindName(Kind), AInfo.IsEmpty() ? TEXT("null") : *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, *FromNow, *ToNow, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
-			}
+			const bool bComplete = Failure.IsEmpty() && bAllOk && Legs.Num() == Stops.Num();
+			Result = FString::Printf(TEXT("{\"product\":\"%s\",\"kind\":\"%s\",\"complete\":%s,\"legsPlanned\":%d,\"legs\":[%s]%s}"),
+				*ProductName, LineKindName(Kind), bComplete ? TEXT("true") : TEXT("false"), Stops.Num(), *FString::Join(Legs, TEXT(",")),
+				Failure.IsEmpty() ? TEXT("") : *(TEXT(",") + Failure));
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -3817,7 +4061,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing). Miners and other extractors snap to the nearest resource node within 120 m of x,y (a free one first) and yaw turns them on it; a node under a destructible rock is refused with coveredBy. build_mode (optional): one of the hologram's own build modes by name (replies list buildModes when there are several); with none given, a hologram that would start on a lift starts on the floor. Splitters, mergers and pipe attachments snap onto the belt, lift or pipe nearest x,y,z within 2 m (reply: snappedTo, snapAt), and otherwise stand where aimed. blueprint (instead of query): place a saved blueprint of this session by name (see blueprints), with the same yaw, grid, flat_z, dry_run and build_mode; its cost comes from the player's inventory. zoop {x,y,z}: extra copies along the piece's own forward, right and up axes (negative for the other way), as the build gun's zoop; the game's per-zoop limit is raised when asked for more (reply: zoop asked, instances, gameMax).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"},"build_mode":{"type":"string"},"blueprint":{"type":"string"},"zoop":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}}}},"required":["x","y","z"]}},
-	{"name":"build_belt","description":"Lay a line like a player: a conveyor belt or lift, pipe, hypertube or railway track, chosen by query. The hologram snaps to a connector near from_* and near to_* (a belt starts at an OUTPUT and ends at an INPUT; pipes, hypertubes and tracks take any free end). With no connector near from_*, the line starts on the surface below that point; with none near to_*, it ends free at that point. The game routes the spline (bends, inclines, supports) and connects the ends itself. The reply gives kind, from and to (null where the end was free) and connectedAfter. Same as build_line. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate points the belt passes through at that height; a pole stands on the ground below each), max_steps (default 10), dry_run (bool). Every reply includes path: the spline points, length and poles as planned, so a dry run shows where the belt would run.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
+	{"name":"build_belt","description":"Lay a line like a player: a conveyor belt or lift, pipe, hypertube or railway track, chosen by query. The hologram snaps to a connector near from_* and near to_* (a belt starts at an OUTPUT and ends at an INPUT; pipes, hypertubes and tracks take any free end). With no connector near from_*, the line starts on a support standing on the surface below that point, raised to from_z; with none near to_*, it ends on a support below to_*, raised to to_z (within the support's height range; supportHeightSet says where the height was set directly). The game routes the spline (bends, inclines, supports) and connects the ends itself. The reply gives kind, from and to (null where the end was free) and connectedAfter. Same as build_line. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: points the route passes through at their height; each ends one line on a support there and the next line starts on its end, so the reply lists legs and says whether the route is complete; lifts take none), max_steps (default 10), dry_run (bool). Every reply includes path: the spline points, length and poles as planned, so a dry run shows where the belt would run.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
 	static const TCHAR* ToolsJsonB = LR"json(
@@ -3995,6 +4239,6 @@ namespace
 {
 	FMcpToolRegistrar RegisterBuildLine({
 		TEXT("build_line"),
-		LR"json({"name":"build_line","description":"Lay a line like a player: a conveyor belt or lift, pipe, hypertube or railway track, chosen by query (required; e.g. 'Conveyor Belt Mk3', 'Conveyor Lift Mk2', 'Pipeline Mk2', 'Hypertube', 'Railway'). The hologram snaps to a connector near from_* and near to_* within radius_m (a belt starts at an OUTPUT and ends at an INPUT; pipes, hypertubes and tracks take any free end). With no connector near from_*, the line starts on the surface below that point; with none near to_*, it ends free at that point. The game routes the spline (bends, inclines, supports) and connects the ends itself. mode: straight or curve where the line has those build modes. via: points the line passes through. dry_run: validate without building. Returns kind, from and to (null where an end was free), connectedAfter, and path (spline points, length, supports).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["query","from_x","from_y","from_z","to_x","to_y","to_z"]}})json",
+		LR"json({"name":"build_line","description":"Lay a line like a player: a conveyor belt or lift, pipe, hypertube or railway track, chosen by query (required; e.g. 'Conveyor Belt Mk3', 'Conveyor Lift Mk2', 'Pipeline Mk2', 'Hypertube', 'Railway'). The hologram snaps to a connector near from_* and near to_* within radius_m (a belt starts at an OUTPUT and ends at an INPUT; pipes, hypertubes and tracks take any free end). With no connector near from_*, the line starts on a support standing on the surface below that point, raised to from_z; with none near to_*, it ends on a support below to_*, raised to to_z (within the support's height range; supportHeightSet says where the height was set directly). The game routes the spline (bends, inclines, supports) and connects the ends itself. mode: straight or curve where the line has those build modes. via: points the route passes through at their height; each ends one line on a support there and the next line starts on its end, so the reply lists legs and says whether the route is complete (lifts take none). dry_run: validate without building. Returns kind, from and to (null where an end was free), connectedAfter, and path (spline points, length, supports).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["query","from_x","from_y","from_z","to_x","to_y","to_z"]}})json",
 		&ToolBuildBelt});
 }
