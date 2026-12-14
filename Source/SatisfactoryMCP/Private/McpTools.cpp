@@ -50,6 +50,7 @@
 #include "Components/SplineComponent.h"
 #include "Hologram/FGWireHologram.h"
 #include "Hologram/FGResourceExtractorHologram.h"
+#include "FGDestructibleActor.h"
 #include "FGConstructDisqualifier.h"
 
 #include <atomic>
@@ -1470,7 +1471,7 @@ namespace
 		{
 			return {true, TEXT("{\"error\":\"arguments x,y,z (meters) required\"}")};
 		}
-		Args->TryGetNumberField(TEXT("yaw"), Yaw);
+		const bool bHasYaw = Args->TryGetNumberField(TEXT("yaw"), Yaw);
 		double FlatZ = 0;
 		const bool bFlat = Args->TryGetNumberField(TEXT("flat_z"), FlatZ);
 		bool DryRun = false;
@@ -1493,7 +1494,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bFlat, FlatZ, bDry, DryRun, &Result]()
+		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bHasYaw, bFlat, FlatZ, bDry, DryRun, &Result]()
 		{
 			TSubclassOf<UFGRecipe> Recipe = nullptr;
 			FString ProductName;
@@ -1542,16 +1543,26 @@ namespace
 					FVector NodeLoc = BestNode->GetActorLocation();
 					FHitResult NodeHit;
 					bool bRealNodeHit = false;
+					AActor* CoverActor = nullptr;
 					// Real trace onto the deposit mesh (like the player's aim ray).
 					const FVector NUp = NodeLoc + FVector(0, 0, 2000.0);
 					const FVector NDn = NodeLoc - FVector(0, 0, 3000.0);
 					FCollisionQueryParams NP(FName(TEXT("McpNodeTrace")));
 					for (ECollisionChannel Ch : { ECC_Visibility, ECC_WorldStatic, ECC_GameTraceChannel1 })
 					{
-						if (World->LineTraceSingleByChannel(NodeHit, NUp, NDn, Ch, NP) && NodeHit.GetActor() == BestNode)
+						if (!World->LineTraceSingleByChannel(NodeHit, NUp, NDn, Ch, NP))
+						{
+							continue;
+						}
+						if (NodeHit.GetActor() == BestNode)
 						{
 							bRealNodeHit = true;
 							break;
+						}
+						AActor* Covering = NodeHit.GetActor();
+						if (!CoverActor && Covering && (Covering->IsA(AFGDestructibleActor::StaticClass()) || Covering->GetClass()->GetName().Contains(TEXT("Destructible"))))
+						{
+							CoverActor = Covering;
 						}
 					}
 					if (!bRealNodeHit)
@@ -1570,6 +1581,10 @@ namespace
 					H->SetHologramLocationAndRotation(NodeHit);
 					H->UpdateHologramPlacement(NodeHit);
 					H->UpdateHologramPlacement(NodeHit);
+					if (bHasYaw)
+					{
+						AlignHologramYaw(H, NodeHit, static_cast<float>(Yaw));
+					}
 					const FVector HL = H->GetActorLocation();
 					Result = FinishHoloBuild(H, World, TEXT("build"), bDry);
 					if (Result.StartsWith(TEXT("{\"built\"")) || Result.StartsWith(TEXT("{\"dryRun\"")))
@@ -1584,6 +1599,11 @@ namespace
 							bBestFree ? TEXT("false") : TEXT("true"), bSnap ? TEXT("true") : TEXT("false"), bRealNodeHit ? TEXT("true") : TEXT("false"), *BestNode->GetClass()->GetName(),
 							BestNode->GetActorLocation().X / 100.0, BestNode->GetActorLocation().Y / 100.0, BestNode->GetActorLocation().Z / 100.0,
 							HL.X / 100.0, HL.Y / 100.0, HL.Z / 100.0);
+						if (CoverActor)
+						{
+							Result = FString::Printf(TEXT("{\"error\":\"node covered by a destructible rock: it must be blown up first\",\"coveredBy\":\"%s\",\"coverObject\":\"%s\",\"placement\":%s}"),
+								*CoverActor->GetClass()->GetName(), *CoverActor->GetPathName(), *Result);
+						}
 					}
 					return;
 				}
@@ -3441,7 +3461,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"save_game","description":"Save the running game as a new save in the current session, named like the player's own saves (<session>_DDMMYY-HHMMSS). It becomes the newest save (the main menu's Continue loads it); earlier saves are untouched. Waits until the save is written. No args.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
-	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
+	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing). Miners and other extractors snap to the nearest resource node within 120 m of x,y (a free one first) and yaw turns them on it; a node under a destructible rock is refused with coveredBy.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
 	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate points the belt passes through at that height; a pole stands on the ground below each), max_steps (default 10), dry_run (bool). Every reply includes path: the spline points, length and poles as planned, so a dry run shows where the belt would run.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
