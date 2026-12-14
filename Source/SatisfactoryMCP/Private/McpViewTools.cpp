@@ -173,10 +173,17 @@ namespace
 		{
 			return McpGame::Error(TEXT("no active game world"));
 		}
-		FVector Location;
-		const bool bPlaced = McpGame::ReadPoint(Args, TEXT(""), Location);
-		FVector LookAt;
-		const bool bLookAt = McpGame::ReadPoint(Args, TEXT("look_"), LookAt);
+		FVector Location = FVector::ZeroVector;
+		bool bPlaced = McpGame::ReadPoint(Args, TEXT(""), Location);
+		FVector LookAt = FVector::ZeroVector;
+		bool bLookAt = McpGame::ReadPoint(Args, TEXT("look_"), LookAt);
+		// With distance, x,y,z name the target when look_x/y/z are not given.
+		if (Args->HasField(TEXT("distance")) && bPlaced && !bLookAt)
+		{
+			LookAt = Location;
+			bLookAt = true;
+			bPlaced = false;
+		}
 		double Yaw = 0, Pitch = 0, Fov = 90, Width = 1280, Height = 720, Frames = 8;
 		const bool bYaw = McpGame::ReadNumber(Args, TEXT("yaw"), Yaw);
 		const bool bPitch = McpGame::ReadNumber(Args, TEXT("pitch"), Pitch);
@@ -192,7 +199,7 @@ namespace
 		Args->TryGetBoolField(TEXT("clear_line"), bClearLine);
 		if (bDistance && !bLookAt)
 		{
-			return McpGame::Error(TEXT("distance places the camera around look_x,look_y,look_z, which are missing"));
+			return McpGame::Error(TEXT("distance places the camera around a target: give look_x,look_y,look_z (or x,y,z)"));
 		}
 		if (Width < 16 || Height < 16 || Width > 7680 || Height > 4320)
 		{
@@ -210,6 +217,7 @@ namespace
 		double CamFov = Fov;
 		FVector MovedFrom = FVector::ZeroVector;
 		bool bMoved = false;
+		int32 PassedNearTarget = 0;
 		FString SetupError;
 		const bool bSetUp = McpGame::RunOnGameThread([&]()
 		{
@@ -251,14 +259,32 @@ namespace
 				{
 					Query.AddIgnoredActor(Pc->GetPawn());
 				}
+				// The target itself and whatever it stands in (a sign on a wall, a machine's own
+				// mesh) are not in the way: hits starting inside something or within 2 m of the
+				// target are passed through.
 				FHitResult Hit;
 				const FVector Away = (CamLocation - LookAt).GetSafeNormal();
 				const FVector From = LookAt + Away * 50.0;
-				if (World->LineTraceSingleByChannel(Hit, From, CamLocation, ECC_Visibility, Query))
+				for (int32 Try = 0; Try < 8; ++Try)
 				{
+					if (!World->LineTraceSingleByChannel(Hit, From, CamLocation, ECC_Visibility, Query))
+					{
+						break;
+					}
+					if (Hit.bStartPenetrating || FVector::Dist(Hit.Location, LookAt) < 200.0)
+					{
+						if (Hit.GetComponent())
+						{
+							Query.AddIgnoredComponent(Hit.GetComponent());
+							++PassedNearTarget;
+							continue;
+						}
+						break;
+					}
 					MovedFrom = CamLocation;
 					bMoved = true;
 					CamLocation = Hit.Location - Away * 50.0;
+					break;
 				}
 			}
 			if (!bFov && !bPlaced && PlayerCam)
@@ -348,6 +374,10 @@ namespace
 		{
 			Info->SetObjectField(TEXT("movedInFrontOfBlockFrom"), McpGame::PointToJson(MovedFrom));
 		}
+		if (PassedNearTarget > 0)
+		{
+			Info->SetNumberField(TEXT("passedThroughNearTarget"), PassedNearTarget);
+		}
 		if (bExposure)
 		{
 			Info->SetNumberField(TEXT("exposure_bias"), Exposure);
@@ -362,6 +392,6 @@ namespace
 
 	FMcpToolRegistrar RegisterView({
 		TEXT("view"),
-		LR"json({"name":"view","description":"Picture of the world from any camera, returned as an image, without moving the player. Camera at x,y,z (meters); aim with look_x,look_y,look_z or yaw/pitch (degrees; yaw 0 = +X east, 90 = +Y south; pitch negative looks down). Without x,y,z it looks from the player's camera. Or give look_x/y/z with distance (meters) to place the camera around the target: yaw/pitch then say where it looks from (default yaw -90 = from the south, pitch -20 = from above). clear_line (default true): if something stands between the target and the camera, the camera moves in front of it. fov (default 90), width/height (default 1280x720), frames (captures before the kept one, default 8, so lighting settles), exposure_bias (if the picture is too dark or bright). Areas far from the player may be unloaded or low detail. Kept as a PNG under Saved/Screenshots/MCP with a line in index.jsonl.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"look_x":{"type":"number"},"look_y":{"type":"number"},"look_z":{"type":"number"},"yaw":{"type":"number"},"pitch":{"type":"number"},"fov":{"type":"number"},"width":{"type":"integer"},"height":{"type":"integer"},"frames":{"type":"integer"},"exposure_bias":{"type":"number"},"distance":{"type":"number"},"clear_line":{"type":"boolean"}}}})json",
+		LR"json({"name":"view","description":"Picture of the world from any camera, returned as an image, without moving the player. Camera at x,y,z (meters); aim with look_x,look_y,look_z or yaw/pitch (degrees; yaw 0 = +X east, 90 = +Y south; pitch negative looks down). Without x,y,z it looks from the player's camera. Or give look_x/y/z (or x,y,z) with distance (meters) to place the camera around the target: yaw/pitch then say where it looks from (default yaw -90 = from the south, pitch -20 = from above). clear_line (default true): if something stands between the target and the camera, the camera moves in front of it; whatever the target sits in or touches (within 2 m) is not counted as in the way. fov (default 90), width/height (default 1280x720), frames (captures before the kept one, default 8, so lighting settles), exposure_bias (if the picture is too dark or bright). Areas far from the player may be unloaded or low detail. Kept as a PNG under Saved/Screenshots/MCP with a line in index.jsonl.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"look_x":{"type":"number"},"look_y":{"type":"number"},"look_z":{"type":"number"},"yaw":{"type":"number"},"pitch":{"type":"number"},"fov":{"type":"number"},"width":{"type":"integer"},"height":{"type":"integer"},"frames":{"type":"integer"},"exposure_bias":{"type":"number"},"distance":{"type":"number"},"clear_line":{"type":"boolean"}}}})json",
 		&ToolView});
 }

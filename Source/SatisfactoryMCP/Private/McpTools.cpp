@@ -289,10 +289,12 @@ namespace
 		FString NameFilter;
 		Args->TryGetStringField(TEXT("name"), NameFilter);
 		NameFilter = NameFilter.ToLower();
+		// near_x and near_y place the search; near_z is optional, and without it the radius
+		// is measured flat.
 		double NX = 0, NY = 0, NZ = 0;
 		const bool bNear = Args->TryGetNumberField(TEXT("near_x"), NX)
-			&& Args->TryGetNumberField(TEXT("near_y"), NY)
-			&& Args->TryGetNumberField(TEXT("near_z"), NZ);
+			&& Args->TryGetNumberField(TEXT("near_y"), NY);
+		const bool bNearZ = Args->TryGetNumberField(TEXT("near_z"), NZ);
 		double Radius = 100.0;
 		Args->TryGetNumberField(TEXT("radius_m"), Radius);
 		int32 Limit = 50;
@@ -307,10 +309,12 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &NameFilter, bNear, NX, NY, NZ, Radius, Limit, bLightweight, &Result]()
+		RunOnGameThread([&World, &NameFilter, bNear, bNearZ, NX, NY, NZ, Radius, Limit, bLightweight, &Result]()
 		{
 			const FVector Center(NX * 100.0, NY * 100.0, NZ * 100.0);
-			TArray<TSharedPtr<FJsonValue>> Items;
+			auto DistCm = [bNearZ, &Center](const FVector& L) { return bNearZ ? FVector::Dist(L, Center) : FVector::Dist2D(L, Center); };
+			// Every match with its distance; the nearest are returned first when a point is given.
+			TArray<TPair<double, TSharedPtr<FJsonObject>>> Found;
 			int32 Matches = 0;
 			for (TActorIterator<AFGBuildable> It(World); It; ++It)
 			{
@@ -324,21 +328,19 @@ namespace
 					continue;
 				}
 				const FVector Loc = (*It)->GetActorLocation();
-				if (bNear && FVector::Dist(Loc, Center) > Radius * 100.0)
+				if (bNear && DistCm(Loc) > Radius * 100.0)
 				{
 					continue;
 				}
 				++Matches;
-				if (Items.Num() < Limit)
-				{
-					TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
-					J->SetStringField(TEXT("class"), Cls);
-					J->SetNumberField(TEXT("x"), Loc.X / 100.0);
-					J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
-					J->SetNumberField(TEXT("z"), Loc.Z / 100.0);
-					J->SetNumberField(TEXT("yaw"), (*It)->GetActorRotation().Yaw);
-					Items.Add(MakeShared<FJsonValueObject>(J));
-				}
+				TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+				J->SetStringField(TEXT("class"), Cls);
+				J->SetNumberField(TEXT("x"), Loc.X / 100.0);
+				J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
+				J->SetNumberField(TEXT("z"), Loc.Z / 100.0);
+				J->SetNumberField(TEXT("yaw"), (*It)->GetActorRotation().Yaw);
+				J->SetStringField(TEXT("object"), (*It)->GetPathName());
+				Found.Add({bNear ? DistCm(Loc) : 0.0, J});
 			}
 			AFGLightweightBuildableSubsystem* LW = bLightweight ? AFGLightweightBuildableSubsystem::Get(World) : nullptr;
 			if (LW)
@@ -358,24 +360,34 @@ namespace
 							continue;
 						}
 						const FVector Loc = D.Transform.GetTranslation();
-						if (bNear && FVector::Dist(Loc, Center) > Radius * 100.0)
+						if (bNear && DistCm(Loc) > Radius * 100.0)
 						{
 							continue;
 						}
 						++Matches;
-						if (Items.Num() < Limit)
-						{
-							TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
-							J->SetStringField(TEXT("class"), Cls);
-							J->SetNumberField(TEXT("x"), Loc.X / 100.0);
-							J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
-							J->SetNumberField(TEXT("z"), Loc.Z / 100.0);
-							J->SetNumberField(TEXT("yaw"), D.Transform.Rotator().Yaw);
-							J->SetBoolField(TEXT("lightweight"), true);
-							Items.Add(MakeShared<FJsonValueObject>(J));
-						}
+						TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+						J->SetStringField(TEXT("class"), Cls);
+						J->SetNumberField(TEXT("x"), Loc.X / 100.0);
+						J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
+						J->SetNumberField(TEXT("z"), Loc.Z / 100.0);
+						J->SetNumberField(TEXT("yaw"), D.Transform.Rotator().Yaw);
+						J->SetBoolField(TEXT("lightweight"), true);
+						Found.Add({bNear ? DistCm(Loc) : 0.0, J});
 					}
 				}
+			}
+			if (bNear)
+			{
+				Found.StableSort([](const TPair<double, TSharedPtr<FJsonObject>>& A, const TPair<double, TSharedPtr<FJsonObject>>& B) { return A.Key < B.Key; });
+			}
+			TArray<TSharedPtr<FJsonValue>> Items;
+			for (int32 i = 0; i < Found.Num() && i < Limit; ++i)
+			{
+				if (bNear)
+				{
+					Found[i].Value->SetNumberField(TEXT("distance_m"), Found[i].Key / 100.0);
+				}
+				Items.Add(MakeShared<FJsonValueObject>(Found[i].Value));
 			}
 			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 			Root->SetNumberField(TEXT("totalMatches"), Matches);
@@ -3365,7 +3377,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_player_state","description":"Player position (meters), yaw, health, velocity.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"list_buildables","description":"List built machines/structures with class and location. Args: max (int, default 100).","inputSchema":{"type":"object","properties":{"max":{"type":"integer"}}}},
 	{"name":"get_buildables_summary","description":"Histogram of all built objects grouped by class name, sorted by count.","inputSchema":{"type":"object","properties":{}}},
-	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters): class, position, yaw. Includes lightweight pieces (foundations, walls, catwalks; marked lightweight: true) at their real positions. Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50), include_lightweight (default true).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"},"include_lightweight":{"type":"boolean"}}}},
+	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters): class, position, yaw, object path (actors), distance_m when a point is given; nearest first. Includes lightweight pieces (foundations, walls, catwalks; marked lightweight: true) at their real positions. Args: name (string), near_x/near_y (numbers: the point), near_z (optional: without it the radius is measured flat), radius_m (default 100), limit (default 50), include_lightweight (default true).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"},"include_lightweight":{"type":"boolean"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"list_storages","description":"Storage containers with contents: items (one entry per inventory slot) and totals (one per item). Args: limit (default 25), include_empty (bool), near_x/near_y/near_z + radius_m filter.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"},"include_empty":{"type":"boolean"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"}}}},
 	{"name":"set_recipe","description":"Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z","product"]}},
