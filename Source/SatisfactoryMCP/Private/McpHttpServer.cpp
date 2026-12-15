@@ -8,6 +8,9 @@
 #include "HAL/PlatformProcess.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <thread>
 
 #include "McpRpc.h"
@@ -22,11 +25,18 @@ namespace
 	// ("token=...", optional "port=..."), otherwise generated at startup and
 	// written to Mods/SatisfactoryMCP/mcp_token.txt (reused across restarts).
 	FString GToken;
-	std::atomic<int32> GActiveConns{0};
+
+	// Connections wait here for one of the server's workers. The workers live as long as the game: every thread
+	// that queues a task for the game thread takes 64 of the engine's 67 million lock free links and never gives
+	// them back, so a thread for each connection would end the game after a few hours of steady calls.
+	std::mutex GQueueMutex;
+	std::condition_variable GQueueSignal;
+	std::deque<FSocket*> GQueue;
+	std::once_flag GWorkersStarted;
 
 	constexpr int32 MaxHeaderBytes = 16 * 1024;
 	constexpr int32 MaxBodyBytes   = 512 * 1024;
-	constexpr int32 MaxActiveConns = 8;
+	constexpr int32 WorkerCount    = 8;
 
 	FString ModConfigDir()
 	{
@@ -130,17 +140,7 @@ namespace
 
 	void HandleConnection(FSocket* Client)
 	{
-		if (++GActiveConns > MaxActiveConns)
-		{
-			static const ANSICHAR Busy[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-			int32 Sent = 0;
-			Client->Send((const uint8*)Busy, UE_ARRAY_COUNT(Busy) - 1, Sent);
-			Client->Close();
-			ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(Client);
-			--GActiveConns;
-			return;
-		}
-		ON_SCOPE_EXIT { --GActiveConns; Client->Close(); if (ISocketSubsystem* SS = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)) SS->DestroySocket(Client); };
+		ON_SCOPE_EXIT { Client->Close(); if (ISocketSubsystem* SS = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)) SS->DestroySocket(Client); };
 
 		TArray<uint8> Buf;
 		static const uint8 HeaderEnd[] = {'\r','\n','\r','\n'};
@@ -303,6 +303,21 @@ namespace
 			SendAll((const uint8*)BodyUtf8.Get(), BodyUtf8.Length());
 		}
 	}
+
+	void WorkerLoop()
+	{
+		while (true)
+		{
+			FSocket* Client = nullptr;
+			{
+				std::unique_lock<std::mutex> Lock(GQueueMutex);
+				GQueueSignal.wait(Lock, []() { return !GQueue.empty(); });
+				Client = GQueue.front();
+				GQueue.pop_front();
+			}
+			HandleConnection(Client);
+		}
+	}
 }
 
 void FMcpHttpServer::Start(int32 Port)
@@ -313,6 +328,13 @@ void FMcpHttpServer::Start(int32 Port)
 	}
 	int32 EffectivePort = Port;
 	LoadOrGenerateToken(Port, EffectivePort);
+	std::call_once(GWorkersStarted, []()
+	{
+		for (int32 i = 0; i < WorkerCount; ++i)
+		{
+			std::thread(WorkerLoop).detach();
+		}
+	});
 	GListenerThread = std::thread([EffectivePort]() { ListenerLoop(EffectivePort); });
 }
 
@@ -383,7 +405,11 @@ void FMcpHttpServer::ListenerLoop(int32 Port)
 		{
 			continue;
 		}
-		std::thread(HandleConnection, Client).detach();
+		{
+			std::lock_guard<std::mutex> Lock(GQueueMutex);
+			GQueue.push_back(Client);
+		}
+		GQueueSignal.notify_one();
 	}
 
 	UE_LOG(LogTemp, Display, TEXT("[MCP] MCP HTTP server stopped"));

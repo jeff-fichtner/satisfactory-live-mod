@@ -997,6 +997,7 @@ namespace
 				return;
 			}
 			UFGInventoryComponent* TargetInv = nullptr;
+			float BestDist = TNumericLimits<float>::Max();
 			auto PropInv=[&](AActor* A,const TCHAR* Name)->UFGInventoryComponent*
 			{
 				for (TFieldIterator<FObjectProperty> Pit(A->GetClass()); Pit; ++Pit)
@@ -1012,34 +1013,36 @@ namespace
 			if (bStorage)
 			{
 				const FVector Center(NX * 100.0, NY * 100.0, NZ * 100.0);
-				// fuel generators within 15 m win over storages at any distance
+				// the nearest of the fuel generators within 15 m and the storages at any distance
 				for (TActorIterator<AFGBuildableGeneratorFuel> It(World); It; ++It)
 				{
 					if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
 					const float D = FVector::Dist((*It)->GetActorLocation(), Center);
-					if (D < 1500.f)
+					if (D < 1500.f && D < BestDist)
 					{
-						TargetInv = (*It)->GetFuelInventory();
-						if (!TargetInv) TargetInv = PropInv(*It, TEXT("mFuelInventory"));
-						if (!TargetInv)
+						UFGInventoryComponent* FuelInv = (*It)->GetFuelInventory();
+						if (!FuelInv) FuelInv = PropInv(*It, TEXT("mFuelInventory"));
+						if (!FuelInv)
 						{
 							TArray<UFGInventoryComponent*> Invs;
 							(*It)->GetComponents<UFGInventoryComponent>(Invs);
 							for (UFGInventoryComponent* I : Invs)
 							{
-								if (I) { TargetInv = I; break; }
+								if (I) { FuelInv = I; break; }
 							}
 						}
-						if (TargetInv) break;
+						if (FuelInv)
+						{
+							BestDist = D;
+							TargetInv = FuelInv;
+						}
 					}
 				}
 			}
 			if (bStorage)
 			{
-				if (!TargetInv)
 				{
 					const FVector Center(NX * 100.0, NY * 100.0, NZ * 100.0);
-					float BestDist = TNumericLimits<float>::Max();
 					for (TActorIterator<AFGBuildableStorage> It(World); It; ++It)
 					{
 						if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
