@@ -61,6 +61,7 @@
 #include "Hologram/FGHologram.h"
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGSplineHologram.h"
+#include "Hologram/FGConveyorLiftHologram.h"
 #include "Hologram/FGPoleHologram.h"
 #include "Components/SplineComponent.h"
 #include "Hologram/FGWireHologram.h"
@@ -1322,10 +1323,86 @@ namespace
 		return Out;
 	}
 
-	// Validate + construct + reconcile build cost against the player inventory.
-	// Destroys the hologram on every path. Returns a JSON result string.
-	FString FinishHoloBuild(AFGHologram* H, UWorld* World, const FString& Label, bool bDryRun = false)
+	// What `force` places past: the refusals a piece gets for clipping through rock, terrain or
+	// other buildings (clearance, floor, aim, placement), and the hologram's own initializing and
+	// soft warnings. Cost, players, creatures, vehicles, snapping and a line's shape still refuse.
+	bool IsForceableReason(TSubclassOf<UFGConstructDisqualifier> D)
 	{
+		if (!D)
+		{
+			return false;
+		}
+		if (UFGConstructDisqualifier::GetIsSoftDisqualifier(D))
+		{
+			return true;
+		}
+		static const TCHAR* Clipping[] = {
+			TEXT("FGCDInitializing"), TEXT("FGCDInvalidAimLocation"), TEXT("FGCDInvalidPlacement"),
+			TEXT("FGCDEncroachingClearance"), TEXT("FGCDEncroachingSoftClearance"), TEXT("FGCDInvalidFloor"),
+		};
+		const FString Name = D->GetName();
+		for (const TCHAR* C : Clipping)
+		{
+			if (Name.Equals(C))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// For `force`: when every reason the hologram and each child it shows give against placing
+	// them is forceable, clears them all, adds their names to Forced and returns true.
+	bool ForcePast(AFGHologram* H, TArray<FString>& Forced)
+	{
+		TArray<AFGHologram*> All{H};
+		for (AFGHologram* Child : H->GetHologramChildren())
+		{
+			if (Child && IsValid(Child))
+			{
+				All.Add(Child);
+			}
+		}
+		TArray<FString> Names;
+		for (AFGHologram* Ho : All)
+		{
+			TArray<TSubclassOf<UFGConstructDisqualifier>> Dq;
+			Ho->GetConstructDisqualifiers(Dq);
+			for (TSubclassOf<UFGConstructDisqualifier> D : Dq)
+			{
+				if (!IsForceableReason(D))
+				{
+					return false;
+				}
+				Names.AddUnique(D->GetName());
+			}
+		}
+		for (AFGHologram* Ho : All)
+		{
+			Ho->ResetConstructDisqualifiers();
+			Ho->SetPlacementMaterialState(EHologramMaterialState::HMS_OK);
+		}
+		for (const FString& N : Names)
+		{
+			if (N != TEXT("FGCDInitializing"))
+			{
+				Forced.AddUnique(N);
+			}
+		}
+		return true;
+	}
+
+	FString ForcedJson(const TArray<FString>& Forced)
+	{
+		return Forced.Num() ? FString::Printf(TEXT(",\"forced\":\"%s\""), *FString::Join(Forced, TEXT("; "))) : FString();
+	}
+
+	// Validate + construct + reconcile build cost against the player inventory.
+	// Destroys the hologram on every path. Returns a JSON result string. bForce places past the
+	// refusals ForcePast clears, and the reply's "forced" names them.
+	FString FinishHoloBuild(AFGHologram* H, UWorld* World, const FString& Label, bool bDryRun = false, bool bForce = false)
+	{
+		TArray<FString> Forced;
 		if (!H) return FString::Printf(TEXT("{\"error\":\"%s: hologram spawn failed\"}"), *Label);
 
 		APlayerController* PC = World->GetFirstPlayerController();
@@ -1379,10 +1456,14 @@ namespace
 					}
 				}
 			}
+			if (!bValid && bForce)
+			{
+				bValid = ForcePast(H, Forced);
+			}
 			const FVector HL = H->GetActorLocation();
 			H->Destroy();
-			return FString::Printf(TEXT("{\"dryRun\":true,\"valid\":%s,\"reasons\":\"%s\",\"at\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f}}"),
-				bValid ? TEXT("true") : TEXT("false"), *Dq, HL.X / 100.0, HL.Y / 100.0, HL.Z / 100.0);
+			return FString::Printf(TEXT("{\"dryRun\":true,\"valid\":%s,\"reasons\":\"%s\",\"at\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f}%s}"),
+				bValid ? TEXT("true") : TEXT("false"), *Dq, HL.X / 100.0, HL.Y / 100.0, HL.Z / 100.0, *ForcedJson(Forced));
 		}
 		if (!H->CanConstruct())
 		{
@@ -1406,7 +1487,7 @@ namespace
 				H->ResetConstructDisqualifiers();
 				H->SetPlacementMaterialState(EHologramMaterialState::HMS_OK);
 			}
-			else
+			else if (!(bForce && ForcePast(H, Forced)))
 			{
 				const FString Dq = HoloDisqualifierText(H);
 				H->Destroy();
@@ -1528,9 +1609,9 @@ namespace
 		const bool bHasBuilt = Built && IsValid(Built);
 		const FVector Loc = bHasBuilt ? Built->GetActorLocation() : HoloPos;
 		const FString Cls = bHasBuilt ? Built->GetClass()->GetName() : TEXT("lightweight-instance");
-		return FString::Printf(TEXT("{\"built\":\"%s\",\"at\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"yaw\":%.0f,\"children\":%d,\"extraCostDeducted\":%d}"),
+		return FString::Printf(TEXT("{\"built\":\"%s\",\"at\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"yaw\":%.0f,\"children\":%d,\"extraCostDeducted\":%d%s}"),
 			*Cls, Loc.X / 100.0, Loc.Y / 100.0, Loc.Z / 100.0,
-			bHasBuilt ? Built->GetActorRotation().Yaw : 0.f, Children.Num(), Deducted);
+			bHasBuilt ? Built->GetActorRotation().Yaw : 0.f, Children.Num(), Deducted, *ForcedJson(Forced));
 	}
 
 	FMcpToolResult ToolBuild(const TSharedPtr<FJsonObject>& Args)
@@ -1568,6 +1649,8 @@ namespace
 		bool DryRun = false;
 		Args->TryGetBoolField(TEXT("dry_run"), DryRun);
 		const bool bDry = DryRun;
+		bool bForce = false;
+		Args->TryGetBoolField(TEXT("force"), bForce);
 		// grid: snap x,y to world-grid cell centers (cell size g, centers at k*g + g/2,
 		// which is exactly how the game's 8m foundation grid sits around world origin).
 		double Grid = 0;
@@ -1585,7 +1668,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &Query, &BlueprintName, &BuildMode, Zoop, bZoop, X, Y, Z, Yaw, bHasYaw, bFlat, FlatZ, bDry, DryRun, &Result]()
+		RunOnGameThread([&World, &Query, &BlueprintName, &BuildMode, Zoop, bZoop, X, Y, Z, Yaw, bHasYaw, bFlat, FlatZ, bDry, DryRun, bForce, &Result]()
 		{
 			TSubclassOf<UFGRecipe> Recipe = nullptr;
 			FString ProductName;
@@ -1797,7 +1880,7 @@ namespace
 						AlignHologramYaw(H, NodeHit, static_cast<float>(Yaw));
 					}
 					const FVector HL = H->GetActorLocation();
-					Result = FinishHoloBuild(H, World, TEXT("build"), bDry);
+					Result = FinishHoloBuild(H, World, TEXT("build"), bDry, bForce);
 					if (Result.StartsWith(TEXT("{\"built\"")) || Result.StartsWith(TEXT("{\"dryRun\"")))
 					{
 						Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"nodeSnap\":true,\"node\":\"%s\",\"nodeAt\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f}}"),
@@ -1960,7 +2043,7 @@ namespace
 				}
 			}
 
-			Result = FinishHoloBuild(H, World, TEXT("build"), bDry);
+			Result = FinishHoloBuild(H, World, TEXT("build"), bDry, bForce);
 			if (Result.StartsWith(TEXT("{\"built\"")) || Result.StartsWith(TEXT("{\"dryRun\"")))
 			{
 				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\"}"), *ProductName);
@@ -2498,6 +2581,8 @@ namespace
 		bool DryRun = false;
 		Args->TryGetBoolField(TEXT("dry_run"), DryRun);
 		const bool bDry = DryRun;
+		bool bForce = false;
+		Args->TryGetBoolField(TEXT("force"), bForce);
 		TArray<FVector> ViaPts;
 		if (const TArray<TSharedPtr<FJsonValue>>* ViaArr = nullptr; Args->TryGetArrayField(TEXT("via"), ViaArr))
 		{
@@ -2519,7 +2604,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, FX, FY, FZ, TX, TY, TZ, Radius, &BeltQuery, &BeltMode, MaxSteps, bDry, DryRun, &ViaPts, &Result]()
+		RunOnGameThread([&World, FX, FY, FZ, TX, TY, TZ, Radius, &BeltQuery, &BeltMode, MaxSteps, bDry, DryRun, bForce, &ViaPts, &Result]()
 		{
 			const FVector A(FX * 100.0, FY * 100.0, FZ * 100.0);
 			const FVector B(TX * 100.0, TY * 100.0, TZ * 100.0);
@@ -2617,43 +2702,66 @@ namespace
 			};
 			// One click as a player makes it: aim, let the hologram settle, click. 1: the game
 			// reports the line placed; 0: the click moved it to its next step; -1: refused throughout.
+			// A click is a press, DoMultiStepPlacement(false); true stands for a quick release, which
+			// takes a step's defaults, and is tried only when a press does nothing.
 			// A hologram and each support it shows keep FGCDInitializing until they have ticked a few
 			// frames. Construct goes ahead with it (FinishHoloBuild), and so does a click: after a few
-			// frames, when only initializing or soft reasons remain, they are cleared before clicking.
+			// frames, when only initializing or soft reasons remain (with force, also those for
+			// clipping), they are cleared before clicking.
+			TArray<FString> ClickForced;
 			auto Click = [&](AFGHologram* Ho, const FHitResult& Aim, TFunctionRef<void()> AfterAim) -> int32
 			{
 				AFGSplineHologram* SH = Cast<AFGSplineHologram>(Ho);
 				const ESplineHologramBuildStep Before = SH ? SH->GetCurrentBuildStep() : ESplineHologramBuildStep::SHBS_FindStart;
 				auto Moved = [&]() { return SH && SH->GetCurrentBuildStep() != Before; };
-				for (int32 t = 0; t < 100; ++t)
+				auto Press = [&]() -> int32
 				{
-					Ho->UpdateHologramPlacement(Aim);
-					AfterAim();
-					if (Ho->DoMultiStepPlacement(true))
+					for (const bool bRelease : {false, true})
 					{
-						return 1;
-					}
-					if (Moved())
-					{
-						return 0;
-					}
-					if (t >= 4 && HoloOnlySoftReasons(Ho))
-					{
-						Ho->ResetConstructDisqualifiers();
-						for (AFGHologram* Child : Ho->GetHologramChildren())
-						{
-							if (Child && IsValid(Child))
-							{
-								Child->ResetConstructDisqualifiers();
-							}
-						}
-						if (Ho->DoMultiStepPlacement(true))
+						if (Ho->DoMultiStepPlacement(bRelease))
 						{
 							return 1;
 						}
 						if (Moved())
 						{
 							return 0;
+						}
+					}
+					return -1;
+				};
+				for (int32 t = 0; t < 100; ++t)
+				{
+					Ho->UpdateHologramPlacement(Aim);
+					AfterAim();
+					if (const int32 R = Press(); R >= 0)
+					{
+						return R;
+					}
+					if (t >= 4)
+					{
+						bool bCleared = false;
+						if (HoloOnlySoftReasons(Ho))
+						{
+							Ho->ResetConstructDisqualifiers();
+							for (AFGHologram* Child : Ho->GetHologramChildren())
+							{
+								if (Child && IsValid(Child))
+								{
+									Child->ResetConstructDisqualifiers();
+								}
+							}
+							bCleared = true;
+						}
+						else if (bForce)
+						{
+							bCleared = ForcePast(Ho, ClickForced);
+						}
+						if (bCleared)
+						{
+							if (const int32 R = Press(); R >= 0)
+							{
+								return R;
+							}
 						}
 					}
 					HoloTickWithChildren(Ho);
@@ -2723,6 +2831,8 @@ namespace
 				UFGConnectionComponent* LegToConn = bLast ? InConn : nullptr;
 				const FString LegToInfo = bLast ? BInfo : FString();
 				const FVector LegTo = Stops[Leg];
+				FString LiftNote;
+				ClickForced.Empty();
 
 				// Each end either snaps to a connector or stands on a support on the surface below
 				// its point, raised to the point's height.
@@ -2844,32 +2954,67 @@ namespace
 				}
 				else
 				{
-					// Lifts: aim at the start and click, then keep aiming at the top (a connector, or
-					// the point asked) and clicking until the game reports the lift placed.
-					const FHitResult LiftTop = LegToConn ? EndAim : MakePointHit(LegTo, nullptr, FVector::UpVector);
-					H->UpdateHologramPlacement(StartAim);
-					for (int32 i = 0; i < MaxSteps && !bPlaced; ++i)
+					// Lifts: a press at the bottom fixes it, the hologram then follows the aim at the
+					// top (a connector, or the point asked) for its height, and the next press places
+					// it. A quick release, DoMultiStepPlacement(true), places the game's default 4 m
+					// lift on the first click. When the point aim leaves a free top's height more than
+					// half a metre off, the top is aimed with a level ray at the height asked.
+					AFGConveyorLiftHologram* LH = Cast<AFGConveyorLiftHologram>(H);
+					const FHitResult PointTop = LegToConn ? EndAim : MakePointHit(LegTo, nullptr, FVector::UpVector);
+					const FHitResult LevelTop = HeightAim(StartBase, LegTo.Z);
+					const double FromZ = LegFromConn ? LegFromConn->GetComponentLocation().Z : LegFrom.Z;
+					const double WantHeight = FMath::Abs(LegTo.Z - FromZ);
+					auto PressAt = [&](const FHitResult& Aim) -> bool
 					{
-						if (H->DoMultiStepPlacement(true))
+						for (int32 t = 0; t < 8; ++t)
 						{
-							bPlaced = true;
-							break;
+							H->UpdateHologramPlacement(Aim);
+							HoloTickWithChildren(H);
 						}
-						H->UpdateHologramPlacement(LiftTop);
-						if (!H->HasActorBegunPlay())
+						if (HoloOnlySoftReasons(H))
 						{
-							H->DispatchBeginPlay();
+							H->ResetConstructDisqualifiers();
 						}
-						for (int32 t = 0; t < 20 && !bPlaced; ++t)
+						else if (bForce)
 						{
-							H->Tick(0.05f);
-							if (H->DoMultiStepPlacement(true))
+							ForcePast(H, ClickForced);
+						}
+						return H->DoMultiStepPlacement(false);
+					};
+					if (PressAt(StartAim))
+					{
+						bPlaced = true;
+					}
+					else
+					{
+						// Fixed, the bottom stays put while the aim moves to the top.
+						const FVector Bottom = H->GetActorLocation();
+						H->UpdateHologramPlacement(PointTop);
+						HoloTickWithChildren(H);
+						if (FVector::Dist(H->GetActorLocation(), Bottom) > 50.0)
+						{
+							LiftNote = TEXT(",\"liftBottom\":\"the press did not fix it\"");
+						}
+						else
+						{
+							bool bLevel = false;
+							for (int32 i = 0; i < MaxSteps && !bPlaced; ++i)
 							{
-								bPlaced = true;
-								break;
+								const FHitResult& Top = bLevel ? LevelTop : PointTop;
+								H->UpdateHologramPlacement(Top);
+								HoloTickWithChildren(H);
+								if (!LegToConn && LH && !bLevel && FMath::Abs(LH->GetHeight() - WantHeight) > 50.0)
+								{
+									bLevel = true;
+									continue;
+								}
+								bPlaced = PressAt(Top);
 							}
-							H->UpdateHologramPlacement(LiftTop);
 						}
+					}
+					if (LH)
+					{
+						LiftNote += FString::Printf(TEXT(",\"liftHeightM\":%.2f,\"liftHeightAskedM\":%.2f"), LH->GetHeight() / 100.0, WantHeight / 100.0);
 					}
 				}
 				if (!bPlaced)
@@ -2877,15 +3022,15 @@ namespace
 					const FString Dq = HoloDisqualifierText(H);
 					const TCHAR* Step = StepName(H);
 					H->Destroy();
-					Failure = FString::Printf(TEXT("\"error\":\"line placement did not complete\",\"kind\":\"%s\",\"leg\":%d,\"stuckAt\":\"%s\",\"reasons\":\"%s\",\"aims\":{\"start\":\"%s\",\"startHeight\":\"%s\",\"end\":\"%s\",\"endHeight\":\"%s\"}"),
-						LineKindName(Kind), Leg, Step, *Dq, StartAimUsed, StartHeightAimUsed, EndAimUsed, EndHeightAimUsed);
+					Failure = FString::Printf(TEXT("\"error\":\"line placement did not complete\",\"kind\":\"%s\",\"leg\":%d,\"stuckAt\":\"%s\",\"reasons\":\"%s\",\"aims\":{\"start\":\"%s\",\"startHeight\":\"%s\",\"end\":\"%s\",\"endHeight\":\"%s\"}%s"),
+						LineKindName(Kind), Leg, Step, *Dq, StartAimUsed, StartHeightAimUsed, EndAimUsed, EndHeightAimUsed, *LiftNote);
 					break;
 				}
 
 				FVector EndPoint = LegTo;
 				LineSplineEnd(H, EndPoint);
 				const FString PathJson = BeltPathJson(H);
-				FString LegResult = FinishHoloBuild(H, World, TEXT("build_line"), bDry);
+				FString LegResult = FinishHoloBuild(H, World, TEXT("build_line"), bDry, bForce);
 				const bool bBuilt = LegResult.StartsWith(TEXT("{\"built\""));
 				const bool bValidDry = LegResult.StartsWith(TEXT("{\"dryRun\":true,\"valid\":true"));
 				if (LegResult.EndsWith(TEXT("}")) && (bBuilt || LegResult.StartsWith(TEXT("{\"dryRun\""))))
@@ -2896,7 +3041,8 @@ namespace
 						*ProductName, LineKindName(Kind), LegFromInfo.IsEmpty() ? TEXT("null") : *LegFromInfo, LegToInfo.IsEmpty() ? TEXT("null") : *LegToInfo, *FromNow, *ToNow,
 						bStartForced ? TEXT("true") : TEXT("false"), bEndForced ? TEXT("true") : TEXT("false"),
 						StartAimUsed, StartHeightAimUsed, EndAimUsed, EndHeightAimUsed, *PathJson,
-						ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
+						*((ModeNote.IsEmpty() ? FString() : FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote)) + LiftNote
+							+ (ClickForced.Num() ? FString::Printf(TEXT(",\"forcedAtClicks\":\"%s\""), *FString::Join(ClickForced, TEXT("; "))) : FString())));
 				}
 				Legs.Add(LegResult);
 				if (!(bBuilt || bValidDry))
@@ -4231,7 +4377,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"save_game","description":"Save the running game as a new save in the current session, named like the player's own saves (<session>_DDMMYY-HHMMSS). It becomes the newest save (the main menu's Continue loads it); earlier saves are untouched. Waits until the save is written. No args.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
-	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing). Miners and other extractors snap to the nearest resource node within 120 m of x,y (a free one first) and yaw turns them on it; a node under a destructible rock is refused with coveredBy. build_mode (optional): one of the hologram's own build modes by name (replies list buildModes when there are several); with none given, a hologram that would start on a lift starts on the floor. Splitters, mergers and pipe attachments snap onto the belt, lift or pipe nearest x,y,z within 2 m (reply: snappedTo, snapAt), and otherwise stand where aimed. blueprint (instead of query): place a saved blueprint of this session by name (see blueprints), with the same yaw, grid, flat_z, dry_run and build_mode; its cost comes from the player's inventory. zoop {x,y,z}: extra copies along the piece's own forward, right and up axes (negative for the other way), as the build gun's zoop; the game's per-zoop limit is raised when asked for more (reply: zoop asked, instances, gameMax).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"},"build_mode":{"type":"string"},"blueprint":{"type":"string"},"zoop":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}}}},"required":["x","y","z"]}},
+	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing), force (bool: place past the refusals for clipping through rock, terrain or other buildings: clearance, floor, aim, placement; cost, players, creatures and snapping still refuse; the reply's forced names what was placed past). Miners and other extractors snap to the nearest resource node within 120 m of x,y (a free one first) and yaw turns them on it; a node under a destructible rock is refused with coveredBy. build_mode (optional): one of the hologram's own build modes by name (replies list buildModes when there are several); with none given, a hologram that would start on a lift starts on the floor. Splitters, mergers and pipe attachments snap onto the belt, lift or pipe nearest x,y,z within 2 m (reply: snappedTo, snapAt), and otherwise stand where aimed. blueprint (instead of query): place a saved blueprint of this session by name (see blueprints), with the same yaw, grid, flat_z, dry_run and build_mode; its cost comes from the player's inventory. zoop {x,y,z}: extra copies along the piece's own forward, right and up axes (negative for the other way), as the build gun's zoop; the game's per-zoop limit is raised when asked for more (reply: zoop asked, instances, gameMax).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"},"force":{"type":"boolean"},"build_mode":{"type":"string"},"blueprint":{"type":"string"},"zoop":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"z":{"type":"integer"}}}},"required":["x","y","z"]}},
 	{"name":"build_belt","description":"Lay a line like a player: a conveyor belt or lift, pipe, hypertube or railway track, chosen by query. The hologram snaps to a connector near from_* and near to_* (a belt starts at an OUTPUT and ends at an INPUT; pipes, hypertubes and tracks take any free end). With no connector near from_*, the line starts on a support standing on the surface below that point, raised to from_z; with none near to_*, it ends on a support below to_*, raised to to_z (within the support's height range; supportHeightSet says where the height was set directly). The game routes the spline (bends, inclines, supports) and connects the ends itself. The reply gives kind, from and to (null where the end was free) and connectedAfter. Same as build_line. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: points the route passes through at their height; each ends one line on a support there and the next line starts on its end, so the reply lists legs and says whether the route is complete; lifts take none), max_steps (default 10), dry_run (bool). Every reply includes path: the spline points, length and poles as planned, so a dry run shows where the belt would run.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
@@ -4410,6 +4556,6 @@ namespace
 {
 	FMcpToolRegistrar RegisterBuildLine({
 		TEXT("build_line"),
-		LR"json({"name":"build_line","description":"Lay a line like a player: a conveyor belt or lift, pipe, hypertube or railway track, chosen by query (required; e.g. 'Conveyor Belt Mk3', 'Conveyor Lift Mk2', 'Pipeline Mk2', 'Hypertube', 'Railway'). The hologram snaps to a connector near from_* and near to_* within radius_m (a belt starts at an OUTPUT and ends at an INPUT; pipes, hypertubes and tracks take any free end). With no connector near from_*, the line starts on a support standing on the surface below that point, raised to from_z; with none near to_*, it ends on a support below to_*, raised to to_z (within the support's height range; supportHeightSet says where the height was set directly). The game routes the spline (bends, inclines, supports) and connects the ends itself. mode: straight or curve where the line has those build modes. via: points the route passes through at their height; each ends one line on a support there and the next line starts on its end, so the reply lists legs and says whether the route is complete (lifts take none). dry_run: validate without building. Returns kind, from and to (null where an end was free), connectedAfter, and path (spline points, length, supports).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["query","from_x","from_y","from_z","to_x","to_y","to_z"]}})json",
+		LR"json({"name":"build_line","description":"Lay a line like a player: a conveyor belt or lift, pipe, hypertube or railway track, chosen by query (required; e.g. 'Conveyor Belt Mk3', 'Conveyor Lift Mk2', 'Pipeline Mk2', 'Hypertube', 'Railway'). The hologram snaps to a connector near from_* and near to_* within radius_m (a belt starts at an OUTPUT and ends at an INPUT; pipes, hypertubes and tracks take any free end). With no connector near from_*, the line starts on a support standing on the surface below that point, raised to from_z; with none near to_*, it ends on a support below to_*, raised to to_z (within the support's height range; supportHeightSet says where the height was set directly). The game routes the spline (bends, inclines, supports) and connects the ends itself. mode: straight or curve where the line has those build modes. via: points the route passes through at their height; each ends one line on a support there and the next line starts on its end, so the reply lists legs and says whether the route is complete (lifts take none). A lift runs from its bottom at from_* to its top at to_* (a connector or the height asked); the reply gives liftHeightM and liftHeightAskedM. dry_run: validate without building. force: place past the refusals for clipping through rock, terrain or other buildings (clearance, floor, aim, placement); cost, players, creatures, snapping and the line's shape still refuse; forced and forcedAtClicks name what was placed past. Returns kind, from and to (null where an end was free), connectedAfter, and path (spline points, length, supports).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"},"force":{"type":"boolean"}},"required":["query","from_x","from_y","from_z","to_x","to_y","to_z"]}})json",
 		&ToolBuildBelt});
 }
