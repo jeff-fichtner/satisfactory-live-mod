@@ -17,6 +17,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 
 #include "FGCharacterPlayer.h"
+#include "FGDropPod.h"
 #include "FGHealthComponent.h"
 #include "Buildables/FGBuildable.h"
 #include "Buildables/FGBuildableStorage.h"
@@ -3107,22 +3108,27 @@ namespace
 	{
 		UFGPowerConnectionComponent* Best = nullptr;
 		float BestDist = 1e30f;
-		for (TActorIterator<AFGBuildable> It(World); It; ++It)
+		auto Consider = [&](AActor* Actor)
 		{
-			if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
-			AFGBuildable* B = *It;
-			if (!B || !IsValid(B) || B->IsValidLowLevelFast(true) == false) continue;
-			if (!IsValid(B)) continue;
 			TArray<UFGPowerConnectionComponent*> Comps;
-			B->GetComponents<UFGPowerConnectionComponent>(Comps);
+			Actor->GetComponents<UFGPowerConnectionComponent>(Comps);
 			for (UFGPowerConnectionComponent* C : Comps)
 			{
-				if (!C) continue;
 				const float D = FVector::Dist(C->GetComponentLocation(), P);
 				if (D > RadiusUU || D >= BestDist) continue;
 				Best = C;
 				BestDist = D;
 			}
+		};
+		for (TActorIterator<AFGBuildable> It(World); It; ++It)
+		{
+			if (!IsValid(*It) || !(*It)->IsValidLowLevelFast(true)) continue;
+			Consider(*It);
+		}
+		// A crash site's pod takes power too, and is no buildable.
+		for (TActorIterator<AFGDropPod> It(World); It; ++It)
+		{
+			Consider(*It);
 		}
 		if (Best)
 		{
