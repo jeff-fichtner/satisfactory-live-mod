@@ -39,6 +39,7 @@
 #include "FGSaveSession.h"
 #include "Buildables/FGBuildableFactory.h"
 #include "Buildables/FGBuildableManufacturer.h"
+#include "Buildables/FGBuildableWaterPump.h"
 #include "FGFactoryConnectionComponent.h"
 #include "FGPipeConnectionComponent.h"
 #include "FGPipeConnectionComponentHyper.h"
@@ -647,14 +648,35 @@ namespace
 				Result = FString::Printf(TEXT("{\"error\":\"more than one recipe matches equally\",\"matches\":[%s]}"), *Quoted(Tied));
 				return;
 			}
-			Manu->SetRecipe(Chosen);
+			// The game keeps the recipe of a machine that still holds parts, so they go to the
+			// player first (or to a crate when the inventory is full), as its own recipe window does.
+			const bool bChange = Manu->GetCurrentRecipe() != Chosen;
+			if (bChange)
+			{
+				APlayerController* PC = World->GetFirstPlayerController();
+				AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+				if (!Char)
+				{
+					Result = TEXT("{\"error\":\"no player to hand the machine's parts to\"}");
+					return;
+				}
+				Manu->MoveOrDropInputInventory(Char);
+				Manu->MoveOrDropOutputInventory(Char);
+				Manu->SetRecipe(Chosen);
+			}
+			if (Manu->GetCurrentRecipe() != Chosen)
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"the machine kept its recipe\",\"recipe\":\"%s\"}"),
+					Manu->GetCurrentRecipe() ? *NameOf(Manu->GetCurrentRecipe()).Replace(TEXT("\""), TEXT("'")) : TEXT(""));
+				return;
+			}
 			FString Products;
 			for (const FItemAmount& P : UFGRecipe::GetProducts(Chosen))
 			{
 				Products += (Products.IsEmpty() ? TEXT("") : TEXT(", ")) + ItemName(P.ItemClass);
 			}
-			Result = FString::Printf(TEXT("{\"recipeSet\":true,\"machine\":\"%s\",\"recipe\":\"%s\",\"recipeClass\":\"%s\",\"product\":\"%s\"}"),
-				*Mach->GetClass()->GetName(), *NameOf(Chosen).Replace(TEXT("\""), TEXT("'")), *Chosen->GetPathName(), *Products);
+			Result = FString::Printf(TEXT("{\"recipeSet\":true,\"changed\":%s,\"machine\":\"%s\",\"recipe\":\"%s\",\"recipeClass\":\"%s\",\"product\":\"%s\"}"),
+				bChange ? TEXT("true") : TEXT("false"), *Mach->GetClass()->GetName(), *NameOf(Chosen).Replace(TEXT("\""), TEXT("'")), *Chosen->GetPathName(), *Products);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -1812,8 +1834,13 @@ namespace
 
 			// Extractor holograms must snap onto a real resource-node actor: the vanilla
 			// build gun hits the node's collider; a plain ground trace fails NeedsResourceNode.
-			if (H->IsA(AFGResourceExtractorHologram::StaticClass()))
+			// A water extractor stands on water instead, wherever it is asked for.
+			const bool bOnWater = H->GetBuildClass() && H->GetBuildClass()->IsChildOf(AFGBuildableWaterPump::StaticClass());
+			if (!bOnWater && H->IsA(AFGResourceExtractorHologram::StaticClass()))
 			{
+				// The node asked for is the nearest one. A free node within 30 m goes before an
+				// occupied one, and a node farther than that is never picked over a nearer one.
+				constexpr double FreeFirst = 3000.0 * 3000.0;
 				AFGResourceNodeBase* BestNode = nullptr;
 				double BestD = 1e18;
 				bool bBestFree = false;
@@ -1824,7 +1851,7 @@ namespace
 					if (N->GetWorld() != World) continue;
 					const double D = FVector::DistSquared2D(N->GetActorLocation(), Target);
 					if (D >= 12000.0 * 12000.0) continue;
-					const bool bFree = !N->IsOccupied();
+					const bool bFree = !N->IsOccupied() && D < FreeFirst;
 					if ((bFree && !bBestFree) || (bFree == bBestFree && D < BestD))
 					{
 						BestD = D;
@@ -4362,7 +4389,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters): class, position, yaw, object path (actors), distance_m when a point is given; nearest first. Includes lightweight pieces (foundations, walls, catwalks; marked lightweight: true) at their real positions. Args: name (string), near_x/near_y (numbers: the point), near_z (optional: without it the radius is measured flat), radius_m (default 100), limit (default 50), include_lightweight (default true).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"},"include_lightweight":{"type":"boolean"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"list_storages","description":"Storage containers with contents: items (one entry per inventory slot) and totals (one per item). With a point, nearest first, each with distance_m. totalStorages counts every one that qualifies, listed or not. Args: limit (default 25), include_empty (bool), near_x/near_y + radius_m (default 200) filter, near_z optional (without it the radius is flat).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"},"include_empty":{"type":"boolean"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"}}}},
-	{"name":"set_recipe","description":"Set the recipe of the manufacturer nearest a point, by product or by recipe name, among the recipes the machine has. product: the item's exact name wins over a name that only contains it, and the standard recipe over an alternate. recipe: the recipe's name, with or without 'Alternate: ' ('Cast Screw'), else a part of it. Equal matches are refused with the list; no match lists the machine's recipes. The reply names the recipe, its class and its products. Args: x,y,z (meters), product or recipe, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"recipe":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z"]}},
+	{"name":"set_recipe","description":"Set the recipe of the manufacturer nearest a point, by product or by recipe name, among the recipes the machine has. product: the item's exact name wins over a name that only contains it, and the standard recipe over an alternate. recipe: the recipe's name, with or without 'Alternate: ' ('Cast Screw'), else a part of it. Equal matches are refused with the list; no match lists the machine's recipes. A change first moves the parts in the machine to the player, as the game's recipe window does. The reply names the recipe, its class, its products and whether it changed. Args: x,y,z (meters), product or recipe, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"recipe":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z"]}},
 	{"name":"get_ground_z","description":"Terrain/building surface Z (meters) at x,y via down-ward trace. Args: x,y (meters).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}},
 	{"name":"get_resource_nodes","description":"Resource nodes: resource name, purity (Impure/Normal/Pure), location in meters. Args: limit (default 60).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
 	{"name":"list_recipes","description":"Game crafting/build recipes (products + ingredients with display names; buildable recipes marked with hologram class). Args: item (substring filter on product names, e.g. 'conveyor'), limit (default 40).","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"limit":{"type":"integer"}}}},

@@ -16,6 +16,8 @@
 #include "FGInventoryComponent.h"
 #include "FGPlayerController.h"
 #include "FGResearchManager.h"
+#include "FGResearchTree.h"
+#include "FGResearchTreeNode.h"
 #include "FGResourceSinkSubsystem.h"
 #include "FGSchematic.h"
 #include "FGSchematicManager.h"
@@ -54,6 +56,28 @@ namespace
 			}
 		}
 		return TEXT("other");
+	}
+
+	// The MAM tree that holds a schematic; null when none does.
+	TSubclassOf<UFGResearchTree> TreeHolding(const AFGResearchManager* Research, TSubclassOf<UFGSchematic> Schematic)
+	{
+		TArray<TSubclassOf<UFGResearchTree>> Trees;
+		Research->GetAllResearchTrees(Trees);
+		for (const TSubclassOf<UFGResearchTree>& Tree : Trees)
+		{
+			if (!Tree)
+			{
+				continue;
+			}
+			for (const UFGResearchTreeNode* Node : UFGResearchTree::GetNodes(Tree))
+			{
+				if (Node && Node->GetNodeSchematic() == Schematic)
+				{
+					return Tree;
+				}
+			}
+		}
+		return nullptr;
 	}
 
 	FString ProgressItemName(TSubclassOf<UFGItemDescriptor> Cls)
@@ -546,9 +570,26 @@ namespace
 					Result = McpGame::Error(TEXT("no research manager"));
 					return;
 				}
+				// Only a hard drive is researched outside a tree: the game crashes when any other
+				// research finishes without the tree that started it.
+				const TSubclassOf<UFGResearchTree> Tree = TreeHolding(Research, Schematic);
+				if (!Tree && UFGSchematic::GetType(Schematic) != ESchematicType::EST_HardDrive)
+				{
+					Result = McpGame::Error(TEXT("no MAM research tree holds this schematic"));
+					return;
+				}
+				if (Tree)
+				{
+					Out->SetStringField(TEXT("tree"), UFGResearchTree::GetDisplayName(Tree).ToString());
+					if (!Research->IsResesearchTreeUnlocked(Tree))
+					{
+						Result = McpGame::Error(FString::Printf(TEXT("the MAM tree '%s' is not unlocked yet"), *UFGResearchTree::GetDisplayName(Tree).ToString()));
+						return;
+					}
+				}
 				Out->SetBoolField(TEXT("gameAllowed"), Research->CanResearchBeInitiated(Schematic));
 				Out->SetBoolField(TEXT("playerCanAfford"), Research->CanAffordResearch(Player.Inventory, Schematic));
-				Research->InitiateResearch(Player.Controller, Schematic, nullptr);
+				Research->InitiateResearch(Player.Controller, Schematic, Tree);
 				Out->SetBoolField(TEXT("researching"), Research->IsResearchBeingConducted(Schematic));
 				Out->SetNumberField(TEXT("secondsLeft"), Research->GetOngoingResearchTimeLeft(Schematic));
 			}
@@ -650,6 +691,6 @@ namespace
 
 	FMcpToolRegistrar RegisterProgress({
 		TEXT("progress"),
-		LR"json({"name":"progress","description":"Act on progression as the player. action: set_milestone (schematic: choose the HUB's active milestone), pay_milestone (pay the active milestone, or schematic, from the player's inventory as far as it goes; takes exactly what was paid), launch (send the ship once the active milestone is paid off), unlock (schematic: give it outright, as if bought), start_research (schematic: start MAM research; reports whether the game allowed it and the player could afford it), claim_research (schematic), claim_hard_drive (hard_drive object path from progression, schematic: the chosen reward), reroll_hard_drive (hard_drive), pay_space_elevator (pay the current space elevator phase from the player's inventory as far as it goes). schematic matches display or class names ignoring case and punctuation; the exact name wins, else the shortest containing it.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["set_milestone","pay_milestone","launch","unlock","start_research","claim_research","claim_hard_drive","reroll_hard_drive","pay_space_elevator"]},"schematic":{"type":"string"},"hard_drive":{"type":"string"}},"required":["action"]}})json",
+		LR"json({"name":"progress","description":"Act on progression as the player. action: set_milestone (schematic: choose the HUB's active milestone), pay_milestone (pay the active milestone, or schematic, from the player's inventory as far as it goes; takes exactly what was paid), launch (send the ship once the active milestone is paid off), unlock (schematic: give it outright, as if bought), start_research (schematic: start MAM research in the tree that holds it; reports the tree, whether the game allowed it and whether the player could afford it), claim_research (schematic), claim_hard_drive (hard_drive object path from progression, schematic: the chosen reward), reroll_hard_drive (hard_drive), pay_space_elevator (pay the current space elevator phase from the player's inventory as far as it goes). schematic matches display or class names ignoring case and punctuation; the exact name wins, else the shortest containing it.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["set_milestone","pay_milestone","launch","unlock","start_research","claim_research","claim_hard_drive","reroll_hard_drive","pay_space_elevator"]},"schematic":{"type":"string"},"hard_drive":{"type":"string"}},"required":["action"]}})json",
 		&ToolProgress});
 }
